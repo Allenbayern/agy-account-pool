@@ -173,11 +173,13 @@ def _model_matches_group(model_name, group):
     return key in name
 
 
-def models_min_score(quota, group="gemini"):
+def models_min_score(quota, group="gemini", threshold=0.15):
     models = quota.get("models") or []
     fracs = []
     zero_models = []
     low_resets = []
+    thresh_val = 0.15 if threshold is None else max(0.0, float(threshold))
+    low_pct_cutoff = thresh_val * 100.0
     for m in models:
         if not isinstance(m, dict):
             continue
@@ -191,21 +193,40 @@ def models_min_score(quota, group="gemini"):
         fracs.append(frac)
         if pct <= 0:
             zero_models.append(name)
-        if pct <= 20:
-            rts = parse_iso_utc(m.get("reset_time"))
-            if rts is not None:
-                low_resets.append(rts)
+        rts = parse_iso_utc(m.get("reset_time"))
+        if rts is not None and pct <= low_pct_cutoff:
+            low_resets.append(rts)
     if not fracs:
         return None, [], None
-    return min(fracs), zero_models, (min(low_resets) if low_resets else None)
+    bottleneck_reset = max(low_resets) if low_resets else None
+    return min(fracs), zero_models, bottleneck_reset
 
 
-def quota_score(acct, now=None, group="gemini"):
+def format_duration_short(seconds):
+    if seconds is None:
+        return ""
+    secs = max(0, int(seconds))
+    if secs <= 0:
+        return "0s"
+    days, rem = divmod(secs, 86400)
+    hours, rem = divmod(rem, 3600)
+    mins, s = divmod(rem, 60)
+    if days > 0:
+        return "%dd%dh" % (days, hours) if hours > 0 else "%dd" % days
+    if hours > 0:
+        return "%dh%dm" % (hours, mins) if mins > 0 else "%dh" % hours
+    if mins > 0:
+        return "%dm%ds" % (mins, s) if s > 0 else "%dm" % mins
+    return "%ds" % s
+
+
+def quota_score(acct, now=None, group="gemini", threshold=0.15):
     now = now if now is not None else time.time()
     quota = (acct or {}).get("quota") or {}
     chosen = select_group(quota, group)
     groups = [chosen] if chosen else [g for g in (quota.get("quota_groups") or []) if isinstance(g, dict)]
-    fracs, windowed, observed, low_resets, all_resets = [], [], [], [], []
+    fracs, windowed, observed, low_resets, future_low_resets = [], [], [], [], []
+    low_cutoff = 0.15 if threshold is None else max(0.0, float(threshold))
     for g in groups:
         for b in (g.get("buckets") or []):
             if not isinstance(b, dict):
@@ -221,12 +242,12 @@ def quota_score(acct, now=None, group="gemini"):
             if b.get("window") in ("5h", "weekly"):
                 windowed.append(fval)
             rts = parse_iso_utc(b.get("reset_time"))
-            if rts is not None:
-                all_resets.append(rts)
-                if fval <= 0.25:
-                    low_resets.append(rts)
+            if rts is not None and fval <= low_cutoff:
+                low_resets.append(rts)
+                if rts > now:
+                    future_low_resets.append(rts)
 
-    models_min, zero_models, model_reset = models_min_score(quota, group=group)
+    models_min, zero_models, model_reset = models_min_score(quota, group=group, threshold=low_cutoff)
     if not fracs and models_min is None:
         return {
             "known": False,
@@ -236,6 +257,7 @@ def quota_score(acct, now=None, group="gemini"):
             "effective_frac": None,
             "zero_models": [],
             "reset_ts": None,
+            "reset_left_s": 0,
             "stale": True,
             "group_name": None,
         }
@@ -248,13 +270,21 @@ def quota_score(acct, now=None, group="gemini"):
     newest = max(observed) if observed else (quota.get("last_updated") or 0)
     stale = (not newest) or ((now - newest) > STALE_SECONDS)
 
-    reset_candidates = []
-    if low_resets:
-        reset_candidates.extend(low_resets)
-    if model_reset is not None:
-        reset_candidates.append(model_reset)
-    if not reset_candidates and all_resets:
-        reset_candidates.extend(all_resets)
+    # Pick the bottleneck reset time ONLY from depleted/low windows (fval <= low_cutoff).
+    # If all windows are healthy above cutoff, do not report a multi-day weekly reset as a bottleneck lock.
+    future_candidates = list(future_low_resets)
+    if model_reset is not None and model_reset > now and (models_min is not None and models_min <= low_cutoff):
+        future_candidates.append(model_reset)
+
+    if future_candidates:
+        chosen_reset = max(future_candidates)
+    else:
+        fallback_candidates = list(low_resets)
+        if model_reset is not None and (models_min is not None and models_min <= low_cutoff):
+            fallback_candidates.append(model_reset)
+        chosen_reset = max(fallback_candidates) if fallback_candidates else None
+
+    reset_left_s = max(0, int(chosen_reset - now)) if (chosen_reset is not None and chosen_reset > now) else 0
 
     return {
         "known": True,
@@ -263,7 +293,8 @@ def quota_score(acct, now=None, group="gemini"):
         "models_min_frac": models_min,
         "effective_frac": effective_frac,
         "zero_models": zero_models,
-        "reset_ts": min(reset_candidates) if reset_candidates else None,
+        "reset_ts": chosen_reset,
+        "reset_left_s": reset_left_s,
         "stale": stale,
         "group_name": str((chosen or {}).get("display_name") or (chosen or {}).get("name") or "all"),
     }
@@ -313,9 +344,8 @@ def quarantine_left(state_or_cds, email, now=None):
 def _above_threshold(eff, threshold):
     if eff is None:
         return False
-    if threshold <= 0:
-        return eff >= 0.0
-    return eff > threshold
+    thresh_val = 0.15 if threshold is None else max(0.0, float(threshold))
+    return eff > thresh_val
 
 
 def pick_healthy(threshold, exclude_email=None, now=None, group="gemini", cooldowns=None, allow_fallback=False):
@@ -326,20 +356,28 @@ def pick_healthy(threshold, exclude_email=None, now=None, group="gemini", cooldo
     for acct in list_accounts():
         if not usable(acct):
             continue
-        score = quota_score(acct, now, group)
+        score = quota_score(acct, now, group, threshold=threshold)
         table.append((acct, score))
+
+    def _is_reset_waiting(s):
+        return bool(
+            s.get("known")
+            and not _above_threshold(s.get("effective_frac"), threshold)
+            and (s.get("reset_left_s") or 0) > 0
+        )
 
     def rank(item):
         acct, s = item
         q_left = quarantine_left(cds, acct.get("email"), now)
-        quarantined = 1 if q_left > 0 else 0
+        quarantined = 1 if (q_left > 0 or _is_reset_waiting(s)) else 0
         if not s["known"]:
-            return (quarantined, 2, 1, 0.0, 0.0)
+            return (quarantined, 2, 1, 0.0, 0.0, 0)
         below = 0 if _above_threshold(s["effective_frac"], threshold) else 1
         fresh = 0 if not s["stale"] else 1
         eff = s["effective_frac"] if s["effective_frac"] is not None else 0.0
         w5 = s["weekly_5h"] if s["weekly_5h"] is not None else 0.0
-        return (quarantined, below, fresh, -eff, -w5)
+        r_left = int(s.get("reset_left_s") or 0)
+        return (quarantined, below, fresh, -eff, -w5, r_left)
 
     table.sort(key=rank)
     for acct, s in table:
@@ -358,12 +396,61 @@ def pick_healthy(threshold, exclude_email=None, now=None, group="gemini", cooldo
                 continue
             if quarantine_left(cds, em, now) > 0:
                 continue
+            if _is_reset_waiting(s):
+                continue
+            if s["known"] and not _above_threshold(s["effective_frac"], threshold):
+                continue
             return acct, s, table
 
     return None, None, table
 
 
-def describe_table(table, desktop_email, cli_email, cooldowns=None, now=None):
+def pick_rotate_candidate(
+    threshold,
+    exclude_email=None,
+    now=None,
+    group="gemini",
+    cooldowns=None,
+    gemini_guard=True,
+):
+    """Pick the best healthy candidate to rotate to, excluding current account.
+
+    When rotating for a non-gemini group (e.g. claude/gpt) with gemini_guard=True,
+    prefer a candidate whose gemini quota is also above threshold so the background
+    gemini watch daemon will not immediately bounce it back.
+    """
+    now = now if now is not None else time.time()
+    cds = cooldowns if isinstance(cooldowns, dict) else {}
+    excl = (exclude_email or "").strip().lower()
+    norm_group = (group or "gemini").strip().lower()
+
+    fallback_acct, fallback_score, table = pick_healthy(
+        threshold,
+        exclude_email=exclude_email,
+        now=now,
+        group=group,
+        cooldowns=cds,
+        allow_fallback=False,
+    )
+    if fallback_acct is None or norm_group == "gemini" or not gemini_guard:
+        return fallback_acct, fallback_score, table, None
+
+    for acct, s in table:
+        em = (acct.get("email") or "").lower()
+        if excl and em == excl:
+            continue
+        if quarantine_left(cds, em, now) > 0:
+            continue
+        if not (s["known"] and _above_threshold(s["effective_frac"], threshold)):
+            continue
+        gem_s = quota_score(acct, now=now, group="gemini", threshold=threshold)
+        if gem_s["known"] and _above_threshold(gem_s["effective_frac"], threshold):
+            return acct, s, table, None
+
+    return fallback_acct, fallback_score, table, "selected_account_gemini_below_threshold"
+
+
+def describe_table(table, desktop_email, cli_email, cooldowns=None, now=None, threshold=0.15):
     now = now if now is not None else time.time()
     cds = cooldowns if isinstance(cooldowns, dict) else {}
     d_low = (desktop_email or "").strip().lower()
@@ -372,6 +459,10 @@ def describe_table(table, desktop_email, cli_email, cooldowns=None, now=None):
     for acct, s in table:
         em = acct.get("email") or ""
         em_low = em.lower()
+        q_left = quarantine_left(cds, em_low, now)
+        r_left = int(s.get("reset_left_s") or 0)
+        below = bool(s.get("known") and not _above_threshold(s.get("effective_frac"), threshold))
+        lock_left = max(q_left, r_left if below else 0)
         rows.append({
             "email": em,
             "is_desktop_account": bool(d_low) and em_low == d_low,
@@ -381,7 +472,13 @@ def describe_table(table, desktop_email, cli_email, cooldowns=None, now=None):
             "models_min_frac": None if s["models_min_frac"] is None else round(s["models_min_frac"], 4),
             "effective_frac": None if s["effective_frac"] is None else round(s["effective_frac"], 4),
             "zero_models": list(s.get("zero_models") or []),
-            "quarantine_left_s": quarantine_left(cds, em_low, now),
+            "quarantine_left_s": q_left,
+            "reset_ts": s.get("reset_ts"),
+            "reset_left_s": r_left,
+            "reset_left_human": format_duration_short(r_left) if r_left > 0 else "",
+            "lock_left_s": lock_left,
+            "lock_left_human": format_duration_short(lock_left) if lock_left > 0 else "",
+            "below_threshold": below,
             "stale": s["stale"],
             "group": s.get("group_name"),
         })

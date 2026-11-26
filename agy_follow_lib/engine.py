@@ -30,8 +30,10 @@ from .config import (
 from .monitor import is_desktop_busy, scan_logs_for_quota_errors
 from .quota import (
     describe_table,
+    format_duration_short,
     list_accounts,
     pick_healthy,
+    pick_rotate_candidate,
     prune_cooldowns,
     quarantine_left,
     quota_score,
@@ -57,15 +59,24 @@ def _empty_score():
         "effective_frac": None,
         "zero_models": [],
         "reset_ts": None,
+        "reset_left_s": 0,
         "stale": True,
         "group_name": None,
     }
 
 
-def _quarantine_secs_from_score(score, now):
+def _quarantine_secs_from_score(score, now, hit_reset_secs=None):
+    candidates = []
+    if hit_reset_secs:
+        try:
+            candidates.append(int(hit_reset_secs))
+        except (TypeError, ValueError):
+            pass
     rts = score.get("reset_ts") if isinstance(score, dict) else None
-    if rts and now < rts <= (now + MAX_QUARANTINE_SECONDS):
-        return max(MIN_QUARANTINE_SECONDS, int(rts - now))
+    if rts and rts > now:
+        candidates.append(int(rts - now))
+    if candidates:
+        return max(MIN_QUARANTINE_SECONDS, min(MAX_QUARANTINE_SECONDS, max(candidates)))
     return DEFAULT_QUARANTINE_SECONDS
 
 
@@ -81,12 +92,16 @@ def run_jit(args):
             cds = prune_cooldowns(state, now=now)
             by_email = {(a.get("email") or "").lower(): a for a in list_accounts()}
             cur_acct = by_email.get((cli_email or "").lower())
+            cur_score = quota_score(cur_acct, now=now, group=args.group, threshold=args.threshold) if cur_acct else _empty_score()
+            cur_eff = cur_score.get("effective_frac")
+            cur_below = bool(cur_score["known"] and cur_eff is not None and cur_eff <= args.threshold)
             healthy = bool(
                 cli_email
                 and is_account_allowed(cli_email)
                 and cur_acct is not None
                 and usable(cur_acct)
                 and quarantine_left(cds, cli_email, now) <= 0
+                and not cur_below
             )
             if not healthy:
                 picked, _, _ = pick_healthy(
@@ -95,7 +110,7 @@ def run_jit(args):
                     now=now,
                     group=args.group,
                     cooldowns=cds,
-                    allow_fallback=True,
+                    allow_fallback=False,
                 )
                 if picked is not None:
                     res = sync_cli_only(
@@ -188,7 +203,7 @@ def evaluate_pool_once(args, state, now=None, dry_run=False, init_log_eof=True, 
         )
     )
 
-    active_score = quota_score(score_acct, now=now, group=args.group) if score_acct else _empty_score()
+    active_score = quota_score(score_acct, now=now, group=args.group, threshold=args.threshold) if score_acct else _empty_score()
     _p, _ps, full_table = pick_healthy(
         args.threshold,
         exclude_email=None,
@@ -214,8 +229,9 @@ def evaluate_pool_once(args, state, now=None, dry_run=False, init_log_eof=True, 
             desktop_hits = [h for h in error_hits if h.get("source") == "desktop"]
             hit = desktop_hits[-1] if desktop_hits else error_hits[-1]
             affected = desktop_email if hit.get("source") == "desktop" else (cli_email or desktop_email)
-        q_secs = hit.get("reset_secs") or DEFAULT_QUARANTINE_SECONDS
-        q_secs = max(MIN_QUARANTINE_SECONDS, min(MAX_QUARANTINE_SECONDS, int(q_secs)))
+        aff_acct = by_email.get((affected or "").lower())
+        aff_score = quota_score(aff_acct, now=now, group=args.group, threshold=args.threshold) if aff_acct else _empty_score()
+        q_secs = _quarantine_secs_from_score(aff_score, now, hit_reset_secs=hit.get("reset_secs"))
         if not dry_run and affected:
             set_account_cooldown(state, affected, now + q_secs, "quota_error_429", now=now)
 
@@ -234,7 +250,7 @@ def evaluate_pool_once(args, state, now=None, dry_run=False, init_log_eof=True, 
                 now=now,
                 group=args.group,
                 cooldowns=cds,
-                allow_fallback=True,
+                allow_fallback=False,
             )
             if picked is not None:
                 target_acct = picked
@@ -291,7 +307,7 @@ def evaluate_pool_once(args, state, now=None, dry_run=False, init_log_eof=True, 
                 now=now,
                 group=args.group,
                 cooldowns=cds,
-                allow_fallback=urgent,
+                allow_fallback=False,
             )
             if (
                 picked is not None
@@ -445,7 +461,7 @@ def evaluate_pool_once(args, state, now=None, dry_run=False, init_log_eof=True, 
         "desktop_quota": score_summary,
         "cooldowns": cds,
         "pending_switch": state.get("pending_switch"),
-        "pool": describe_table(full_table, desktop_email, cli_email, cooldowns=cds, now=now),
+        "pool": describe_table(full_table, desktop_email, cli_email, cooldowns=cds, now=now, threshold=args.threshold),
         "note": note or None,
     }
     if schema_drift:
@@ -521,7 +537,7 @@ def _evaluate_legacy(args, state, now, dry_run=False):
         "threshold": args.threshold,
         "quota_group": args.group,
         "warning": "schema_drift" if schema_drift else None,
-        "pool": describe_table(table, meta.get("raw_email"), have_email, cooldowns=cds, now=now),
+        "pool": describe_table(table, meta.get("raw_email"), have_email, cooldowns=cds, now=now, threshold=args.threshold),
         "note": note,
     }, (0 if in_sync else 2)
 
@@ -561,7 +577,15 @@ def _print_check(status):
             if row.get("is_cli_account"):
                 marks.append("CLI")
             if row.get("quarantine_left_s"):
-                marks.append("隔离%ds" % row["quarantine_left_s"])
+                q_s = int(row["quarantine_left_s"])
+                marks.append("隔离%ds(%s)" % (q_s, format_duration_short(q_s) or ("%ds" % q_s)))
+                if row.get("below_threshold") and (row.get("reset_left_s") or 0) > q_s:
+                    marks.append("待重置%s(%ds)" % (row.get("reset_left_human"), row["reset_left_s"]))
+            elif row.get("below_threshold"):
+                if row.get("reset_left_s"):
+                    marks.append("待重置%s(%ds)" % (row.get("reset_left_human"), row["reset_left_s"]))
+                else:
+                    marks.append("低于阈值(待刷新)")
             tag = ("  ← " + "/".join(marks)) if marks else ""
             print("  %-28s w5h=%-7s mod=%-7s eff=%-7s%s" % (
                 row.get("email"), row.get("weekly_5h"), row.get("models_min_frac"), row.get("effective_frac"), tag,
@@ -577,12 +601,20 @@ def _print_check(status):
 def _handle_switch_to(args):
     email = (args.switch_to or "").strip().lower()
     if not is_account_allowed(email):
-        print("ERROR Account excluded or not allowed by policy: %s" % email, file=sys.stderr)
+        msg = "Account excluded or not allowed by policy: %s" % email
+        if args.json:
+            print(json.dumps({"ok": False, "action": "error", "error": msg}, ensure_ascii=False))
+        else:
+            print("ERROR %s" % msg, file=sys.stderr)
         return 4
     by_email = {(a.get("email") or "").lower(): a for a in list_accounts()}
     acct = by_email.get(email)
     if not acct or not usable(acct):
-        print("ERROR 账号不存在或不可用: %s" % email, file=sys.stderr)
+        msg = "账号不存在或不可用: %s" % email
+        if args.json:
+            print(json.dumps({"ok": False, "action": "error", "error": msg}, ensure_ascii=False))
+        else:
+            print("ERROR %s" % msg, file=sys.stderr)
         return 3
     extra_logs = getattr(args, "extra_log", None) or []
     with acquire_lock(nonblocking=False):
@@ -606,7 +638,10 @@ def _handle_switch_to(args):
             extra_logs=extra_logs,
         )
         if not ok:
-            print(json.dumps({"ok": False, "error": res.get("error")}, ensure_ascii=False))
+            if args.json:
+                print(json.dumps({"ok": False, "action": "error", "error": res.get("error")}, ensure_ascii=False))
+            else:
+                print("ERROR 切换失败: %s" % res.get("error"), file=sys.stderr)
             return 4
         if args.json:
             print(json.dumps({"ok": True, "switched_to": acct.get("email"), "cli_only": args.cli_only}, ensure_ascii=False))
@@ -614,6 +649,183 @@ def _handle_switch_to(args):
             print("已切换 CLI 账号至: %s (cli_only=True)" % acct.get("email"))
         else:
             print("已切换双端账号至: %s (cli_only=%s)" % (acct.get("email"), args.cli_only))
+        return 0
+
+
+def _handle_rotate(args):
+    def _emit(payload, human_msg=None, is_error=False):
+        if args.json:
+            print(json.dumps(payload, ensure_ascii=False))
+        elif human_msg:
+            print(human_msg, file=(sys.stderr if is_error else sys.stdout))
+
+    cli_only = bool(getattr(args, "cli_only", False))
+    extra_logs = getattr(args, "extra_log", None) or []
+    expected_raw = (getattr(args, "expected_current", None) or "").strip()
+    expected_low = expected_raw.lower()
+    rotate_reason = getattr(args, "rotate_reason", None) or "manual"
+    trigger = "rotate_%s" % rotate_reason
+
+    with acquire_lock(nonblocking=False):
+        now = time.time()
+        state = load_state()
+        cds = prune_cooldowns(state, now=now)
+        cli_email, _ = cli_identity()
+        by_email = {(a.get("email") or "").lower(): a for a in list_accounts()}
+
+        if cli_only:
+            desktop_email = None
+            cur_email = cli_email
+            cur_acct = by_email.get((cur_email or "").lower())
+        else:
+            cur_acct, _, meta = tools_active_account("classic")
+            desktop_email = (cur_acct or {}).get("email") or meta.get("raw_email")
+            cur_email = desktop_email or cli_email
+            if cur_acct is None and cur_email:
+                cur_acct = by_email.get(cur_email.lower())
+
+        # Branch 1: already rotated by background daemon (prevent A -> B -> C double-hop)
+        if expected_low and cur_email and cur_email.strip().lower() != expected_low:
+            final_cli = cli_email
+            if (
+                not cli_only
+                and cur_acct is not None
+                and usable(cur_acct)
+                and (cli_email or "").strip().lower() != (desktop_email or "").strip().lower()
+            ):
+                sync_cli_only(
+                    cur_acct,
+                    no_reload=args.no_reload,
+                    sync_cursor_flag=True,
+                    force=False,
+                )
+                reap_orphan_sidecars()
+                final_cli = cur_acct.get("email") or cur_email
+            elif not final_cli:
+                final_cli = cur_email
+
+            payload = {
+                "ok": True,
+                "action": "already_rotated",
+                "from_account": expected_raw,
+                "to_account": cur_email,
+                "desktop_account": desktop_email,
+                "cli_account": final_cli,
+                "group": args.group,
+            }
+            _emit(payload, "后台守护已提前切号: %s -> %s" % (expected_raw, cur_email))
+            return 0
+
+        # Branch 2: desktop streaming busy guard
+        if (
+            not cli_only
+            and getattr(args, "respect_busy", False)
+            and not getattr(args, "force_desktop", False)
+        ):
+            busy, busy_reason = is_desktop_busy(idle_seconds=args.idle_seconds, now=now)
+            if busy:
+                payload = {
+                    "ok": False,
+                    "action": "desktop_busy",
+                    "reason": busy_reason,
+                    "from_account": cur_email,
+                    "desktop_account": desktop_email,
+                    "cli_account": cli_email,
+                    "idle_seconds": args.idle_seconds,
+                }
+                _emit(
+                    payload,
+                    "桌面端正在流式生成中 (%s)，暂未切号（可加 --force-desktop 强制切换）" % busy_reason,
+                    is_error=True,
+                )
+                return 3
+
+        # Branch 3: select healthy candidate (prefer gemini-safe on claude/gpt)
+        best, _best_score, table, warn = pick_rotate_candidate(
+            args.threshold,
+            exclude_email=cur_email,
+            now=now,
+            group=args.group,
+            cooldowns=cds,
+            gemini_guard=True,
+        )
+        if best is None:
+            payload = {
+                "ok": False,
+                "action": "no_healthy_candidate",
+                "from_account": cur_email,
+                "desktop_account": desktop_email,
+                "cli_account": cli_email,
+                "group": args.group,
+                "threshold": args.threshold,
+                "accounts": describe_table(
+                    table,
+                    desktop_email,
+                    cli_email,
+                    cooldowns=cds,
+                    now=now,
+                    threshold=args.threshold,
+                ),
+            }
+            _emit(
+                payload,
+                "池中无可用健康候选账号（group=%s, threshold=%.0f%%）" % (args.group, args.threshold * 100),
+                is_error=True,
+            )
+            return 2
+
+        # Branch 4: compute quarantine & execute switch
+        q_arg = getattr(args, "quarantine_seconds", None)
+        if q_arg is not None:
+            quarantine_s = max(0, int(q_arg))
+        elif rotate_reason == "quota_error":
+            cur_score = quota_score(cur_acct, now=now, group=args.group, threshold=args.threshold) if cur_acct else _empty_score()
+            quarantine_s = max(DEFAULT_QUARANTINE_SECONDS, _quarantine_secs_from_score(cur_score, now))
+        else:
+            quarantine_s = MIN_QUARANTINE_SECONDS
+
+        if cur_email and quarantine_s > 0:
+            set_account_cooldown(state, cur_email, now + quarantine_s, trigger, now=now)
+
+        ok, res = switch_desktop_and_cli(
+            best,
+            state,
+            trigger,
+            cur_email,
+            now=now,
+            cli_only=cli_only,
+            no_reload=args.no_reload,
+            sync_cursor_flag=True,
+            notify=not args.no_notify,
+            force=True,
+            extra_logs=extra_logs,
+        )
+        if not ok:
+            payload = {
+                "ok": False,
+                "action": "error",
+                "error": res.get("error"),
+                "from_account": cur_email,
+                "to_account": best.get("email"),
+            }
+            _emit(payload, "切号失败: %s" % res.get("error"), is_error=True)
+            return 4
+
+        to_email = best.get("email")
+        payload = {
+            "ok": True,
+            "action": "switched",
+            "from_account": cur_email,
+            "to_account": to_email,
+            "desktop_account": None if cli_only else to_email,
+            "cli_account": to_email,
+            "group": args.group,
+            "quarantined_seconds": quarantine_s,
+            "cli_only": cli_only,
+        }
+        if warn:
+            payload["warning"] = warn
+        _emit(payload, "已切换账号: %s -> %s (group=%s)" % (cur_email or "?", to_email, args.group))
         return 0
 
 
@@ -734,7 +946,13 @@ def build_parser():
     g.add_argument("--force", action="store_true", help="强制重写 CLI 凭据文件")
     g.add_argument("--watch", action="store_true", help="常驻守护监听 429 日志与额度变化")
     g.add_argument("--switch-to", metavar="EMAIL", help="手动双端切换到指定邮箱账号")
+    g.add_argument("--rotate", action="store_true", help="切离当前账号并切换至下一个健康账号")
     g.add_argument("--clear-cooldowns", action="store_true", help="清空单账号隔离冷却记录")
+    ap.add_argument("--expected-current", default="", metavar="EMAIL", help="--rotate 防双跳：若当前账号已不是该邮箱则返回 already_rotated")
+    ap.add_argument("--rotate-reason", choices=["manual", "quota_error"], default="manual", help="--rotate 切号原因（决定默认原号冷却时长）")
+    ap.add_argument("--quarantine-seconds", type=int, default=None, help="--rotate 显式指定原号冷却秒数（0 表示不写入冷却）")
+    ap.add_argument("--respect-busy", action="store_true", help="--rotate 切号前检查桌面端是否在流式生成")
+    ap.add_argument("--force-desktop", action="store_true", help="--rotate 无视 --respect-busy 强制双端切号")
     ap.add_argument("--mode", choices=["pool", "follow", "quota", "hybrid"], default="pool")
     ap.add_argument("--source", choices=["classic", "auto", "agy-binding", "target"], default=None)
     ap.add_argument("--group", default="gemini", help="监控额度分组（默认 gemini）")
@@ -772,6 +990,9 @@ def main(argv=None):
 
     if args.switch_to:
         return _handle_switch_to(args)
+
+    if args.rotate:
+        return _handle_rotate(args)
 
     if args.watch:
         return run_watch(args)

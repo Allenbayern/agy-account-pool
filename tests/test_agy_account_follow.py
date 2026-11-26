@@ -494,6 +494,161 @@ class TestAgyAccountPool(unittest.TestCase):
                 switcher.notify_macos("title", "message")
                 mock_run.assert_not_called()
 
+    def test_15_bottleneck_weekly_reset_countdown_and_no_fallback_to_empty(self):
+        now = 1795410000
+        weekly_reset_iso = _dt.datetime.fromtimestamp(now + 4 * 86400, tz=_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        five_h_reset_iso = _dt.datetime.fromtimestamp(now + 1800, tz=_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        # Account 1: weekly exhausted (0.013, resets in 4 days), 5h also low (0.10, resets in 30m)
+        a1 = _acct_payload("id-1", "acct1@example.com", w5h=0.10, weekly=0.013, gem_pct=1, now=now)
+        a1["quota"]["quota_groups"][0]["buckets"][0]["reset_time"] = weekly_reset_iso
+        a1["quota"]["quota_groups"][0]["buckets"][1]["reset_time"] = five_h_reset_iso
+        for m in a1["quota"]["models"]:
+            if "gemini" in m["name"] and "argon" not in m["name"]:
+                m["reset_time"] = weekly_reset_iso
+
+        # Account 2: weekly also below threshold (0.06, resets in 4 days), 5h full (1.0), NOT in state cooldowns
+        a2 = _acct_payload("id-2", "acct2@example.com", w5h=1.0, weekly=0.06, gem_pct=6, now=now)
+        a2["quota"]["quota_groups"][0]["buckets"][0]["reset_time"] = weekly_reset_iso
+        a2["quota"]["quota_groups"][0]["buckets"][1]["reset_time"] = five_h_reset_iso
+        for m in a2["quota"]["models"]:
+            if "gemini" in m["name"] and "argon" not in m["name"]:
+                m["reset_time"] = weekly_reset_iso
+
+        for a in (a1, a2):
+            config.atomic_write_json(os.path.join(self.tools, "accounts", "%s.json" % a["id"]), a)
+        config.atomic_write_json(
+            os.path.join(self.tools, "accounts.json"),
+            {"current_account_id": "id-1", "current_classic_account_id": "id-1", "current_agy_account_id": "id-1"},
+        )
+        switcher.sync_cli_only(a1, no_reload=True, sync_cursor_flag=False, force=True)
+
+        # Bottleneck reset should pick the 4-day weekly reset, not the 30m 5h reset
+        s1 = quota.quota_score(a1, now=now, group="gemini", threshold=0.15)
+        self.assertEqual(s1["reset_left_s"], 4 * 86400)
+        self.assertEqual(engine._quarantine_secs_from_score(s1, now), 4 * 86400)
+
+        # Urgent check or 429 must NOT fallback to a2 (since a2 is also below threshold and waiting for reset)
+        state = {}
+        st = engine.evaluate_pool_once(self._args(), state, now=now, dry_run=False)
+        self.assertEqual(st["decision"], "pool_exhausted")
+        self.assertFalse(os.path.exists(self.at_calls))
+
+        # Even on 429 error, must not switch to depleted account a2, and must quarantine a1 for 4 days
+        hits = [{"source": "desktop", "path": self.desktop_log, "line_summary": "429 quota", "reset_secs": 1800, "detected_at": now}]
+        st_429 = engine.evaluate_pool_once(self._args(), state, now=now, dry_run=False, pre_hits=hits)
+        self.assertEqual(st_429["decision"], "pool_exhausted")
+        self.assertEqual(quota.quarantine_left(state, "acct1@example.com", now=now), 4 * 86400)
+        self.assertFalse(os.path.exists(self.at_calls))
+
+        # Check describe_table and _print_check countdown fields
+        pool_by_email = {r["email"]: r for r in st_429["pool"]}
+        self.assertEqual(pool_by_email["acct2@example.com"]["reset_left_s"], 4 * 86400)
+        self.assertEqual(pool_by_email["acct2@example.com"]["reset_left_human"], "4d")
+        self.assertTrue(pool_by_email["acct2@example.com"]["below_threshold"])
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            engine._print_check(st_429)
+        self.assertIn("待重置4d(345600s)", buf.getvalue())
+
+        # Also verify: if weekly is healthy (0.20 > 0.15) and only 5h is low (0.05, resets in 30m),
+        # bottleneck reset is 30m (1800s), NOT the 4-day weekly reset.
+        a3 = _acct_payload("id-3", "acct3@example.com", w5h=0.05, weekly=0.20, gem_pct=20, now=now)
+        a3["quota"]["quota_groups"][0]["buckets"][0]["reset_time"] = weekly_reset_iso
+        a3["quota"]["quota_groups"][0]["buckets"][1]["reset_time"] = five_h_reset_iso
+        s3 = quota.quota_score(a3, now=now, group="gemini", threshold=0.15)
+        self.assertEqual(s3["reset_left_s"], 1800)
+
+    def test_16_rotate_manual_already_rotated_busy_claude_and_exhausted(self):
+        accts = self._seed_pool(desktop_id="id-1")
+        switcher.sync_cli_only(accts["acct1@example.com"], no_reload=True, sync_cursor_flag=False, force=True)
+
+        # Seed a pending_switch and an old 429 line in desktop log to verify rotate clears both
+        with open(self.desktop_log, "w", encoding="utf-8") as fh:
+            fh.write("E1125 02:00:00.000 123 http_helpers.go:42] HTTP 429 RESOURCE_EXHAUSTED\n")
+        config.save_state({"pending_switch": {"first_seen_ts": int(time.time()) - 30, "target": "acct2@example.com"}})
+
+        # 1. Manual rotate from healthy 100% acct1 -> switches to acct3 (99%) and writes 300s cooldown
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = engine.main(["--rotate", "--group", "gemini", "--threshold", "0.20", "--rotate-reason", "manual", "--json"])
+        self.assertEqual(rc, 0)
+        res = json.loads(buf.getvalue().strip())
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["action"], "switched")
+        self.assertEqual(res["from_account"], "acct1@example.com")
+        self.assertEqual(res["to_account"], "acct3@example.com")
+        self.assertEqual(res["quarantined_seconds"], config.MIN_QUARANTINE_SECONDS)
+        st = config.load_state()
+        self.assertNotIn("pending_switch", st)
+        self.assertGreater(quota.quarantine_left(st, "acct1@example.com"), 0)
+        self.assertEqual(
+            (st.get("log_cursors") or {}).get(self.desktop_log, {}).get("offset"),
+            os.path.getsize(self.desktop_log),
+        )
+
+        # 2. already_rotated: expected-current=acct1 when active is already acct3 -> no double-hop, acct3 not quarantined
+        buf2 = io.StringIO()
+        with redirect_stdout(buf2):
+            rc2 = engine.main([
+                "--rotate",
+                "--expected-current", "acct1@example.com",
+                "--rotate-reason", "quota_error",
+                "--json",
+            ])
+        self.assertEqual(rc2, 0)
+        res2 = json.loads(buf2.getvalue().strip())
+        self.assertEqual(res2["action"], "already_rotated")
+        self.assertEqual(res2["from_account"], "acct1@example.com")
+        self.assertEqual(res2["to_account"], "acct3@example.com")
+        self.assertEqual(quota.quarantine_left(config.load_state(), "acct3@example.com"), 0)
+
+        # 3. respect-busy blocks when desktop is actively streaming (exit=3), --force-desktop overrides
+        now_dt = _dt.datetime.now()
+        busy_line = "I%02d%02d %02d:%02d:%02d.000 100 http_helpers.go:1] streamGenerateContent active\n" % (
+            now_dt.month, now_dt.day, now_dt.hour, now_dt.minute, now_dt.second
+        )
+        with open(self.desktop_log, "a", encoding="utf-8") as fh:
+            fh.write(busy_line)
+
+        buf3 = io.StringIO()
+        with redirect_stdout(buf3):
+            rc3 = engine.main(["--rotate", "--respect-busy", "--idle-seconds", "60", "--json"])
+        self.assertEqual(rc3, 3)
+        res3 = json.loads(buf3.getvalue().strip())
+        self.assertFalse(res3["ok"])
+        self.assertEqual(res3["action"], "desktop_busy")
+
+        buf3b = io.StringIO()
+        with redirect_stdout(buf3b):
+            rc3b = engine.main(["--rotate", "--respect-busy", "--force-desktop", "--group", "claude", "--threshold", "0.20", "--json"])
+        self.assertEqual(rc3b, 0)
+        res3b = json.loads(buf3b.getvalue().strip())
+        self.assertEqual(res3b["action"], "switched")
+        # acct2 has claude=100 AND gemini=95 (dual healthy); acct4 has claude=45 & gemini=0 -> must pick acct2 with no warning
+        self.assertEqual(res3b["to_account"], "acct2@example.com")
+        self.assertNotIn("warning", res3b)
+
+        # 4. Non-gemini fallback warning when ONLY gemini-depleted account has claude quota
+        buf4 = io.StringIO()
+        with redirect_stdout(buf4):
+            rc4 = engine.main(["--rotate", "--group", "claude", "--threshold", "0.20", "--json"])
+        self.assertEqual(rc4, 0)
+        res4 = json.loads(buf4.getvalue().strip())
+        self.assertEqual(res4["to_account"], "acct4@example.com")
+        self.assertEqual(res4.get("warning"), "selected_account_gemini_below_threshold")
+
+        # 5. All other accounts quarantined/exhausted -> no_healthy_candidate (exit=2) with accounts list
+        buf5 = io.StringIO()
+        with redirect_stdout(buf5):
+            rc5 = engine.main(["--rotate", "--group", "gemini", "--threshold", "0.20", "--json"])
+        self.assertEqual(rc5, 2)
+        res5 = json.loads(buf5.getvalue().strip())
+        self.assertFalse(res5["ok"])
+        self.assertEqual(res5["action"], "no_healthy_candidate")
+        self.assertIsInstance(res5.get("accounts"), list)
+        self.assertGreaterEqual(len(res5["accounts"]), 4)
+
 
 if __name__ == "__main__":
     unittest.main()
