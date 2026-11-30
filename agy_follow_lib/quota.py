@@ -9,6 +9,11 @@ import time
 from .config import (
     DEFAULT_QUARANTINE_SECONDS,
     MIN_QUARANTINE_SECONDS,
+    STAIR_BURN_THROUGH_SECONDS,
+    STAIR_DEBOUNCE_SECONDS,
+    STAIR_MIN_DELTA,
+    STAIR_RECOVERY_EFF_JUMP,
+    STAIR_RECOVERY_RESET_ADVANCE_SECONDS,
     STALE_SECONDS,
     get_paths,
     is_account_allowed,
@@ -683,20 +688,26 @@ def infer_429_group(acct, target_group, hit_reset_secs, now, threshold=0.15, tol
     return norm_target, "default"
 
 
-def reconcile_cooldowns(state, accounts_by_email, group, threshold, now=None, tolerance_s=300):
+def reconcile_cooldowns(state, accounts_by_email, group, threshold, now=None, tolerance_s=300, stairs=None):
     """Migrate legacy cross-group cooldowns and heal stale long locks contradicted by fresh snapshots."""
     now = now if now is not None else time.time()
     norm_group = normalize_group(group)
     cds = prune_cooldowns(state, now=now)
     if norm_group == "all" or not isinstance(accounts_by_email, dict):
         return []
+    stair_active = bool(stairs) and norm_group == "gemini"
+    heal_threshold = float(stairs[-1]) if stair_active else threshold
     healed = []
     for em_low, info in list(cds.items()):
         acct = accounts_by_email.get(em_low)
         if not acct:
             continue
-        target_score = quota_score(acct, now=now, group=norm_group, threshold=threshold)
-        target_alive = bool(target_score["known"] and _above_threshold(target_score.get("effective_frac"), threshold))
+        target_score = quota_score(acct, now=now, group=norm_group, threshold=heal_threshold)
+        target_alive = bool(
+            target_score["known"]
+            and _above_threshold(target_score.get("effective_frac"), heal_threshold)
+            and (not stair_active or not target_score.get("zero_models"))
+        )
         has_groups = isinstance(info.get("groups"), dict) and bool(info["groups"])
         is_legacy = ("until" in info) and (not has_groups)
 
@@ -725,13 +736,21 @@ def reconcile_cooldowns(state, accounts_by_email, group, threshold, now=None, to
                 healed.append((em_low, "migrated_to_%s" % other_g))
                 continue
 
-        # Case B: heal stale/misattributed long lock when fresh snapshot shows target group healthy.
+        # Case B: heal stale/misattributed long lock or legacy threshold long lock in stair mode.
         entry = info if is_legacy else (info.get("groups") or {}).get(norm_group)
         if isinstance(entry, dict) and (entry.get("until") or 0) > now:
             reason = str(entry.get("reason") or "")
             set_at = int(entry.get("set_at") or 0)
             until = int(entry.get("until") or 0)
-            if (
+            is_legacy_threshold_stair_heal = bool(
+                stair_active
+                and reason in ("threshold_idle", "threshold_max_wait", "threshold_urgent", "threshold_cli")
+                and set_at > 0
+                and (until - set_at) > max(DEFAULT_QUARANTINE_SECONDS, STAIR_DEBOUNCE_SECONDS)
+                and target_alive
+                and (not target_score.get("projected_reset"))
+            )
+            is_stale_long_lock_heal = bool(
                 reason not in ("manual_rotate", "rotate_manual")
                 and set_at > 0
                 and (until - set_at) > DEFAULT_QUARANTINE_SECONDS
@@ -740,7 +759,8 @@ def reconcile_cooldowns(state, accounts_by_email, group, threshold, now=None, to
                 and (not target_score.get("projected_reset"))
                 and target_score.get("has_weekly_bucket")
                 and float(target_score.get("newest_observed_ts") or 0) > (set_at + 60)
-            ):
+            )
+            if is_legacy_threshold_stair_heal or is_stale_long_lock_heal:
                 if is_legacy:
                     cds.pop(em_low, None)
                 else:
@@ -859,11 +879,328 @@ def pick_rotate_candidate(
     return fallback_acct, fallback_score, table, "selected_account_gemini_below_threshold"
 
 
-def describe_table(table, desktop_email, cli_email, cooldowns=None, now=None, threshold=0.15, group=None):
+def parse_stair_thresholds(raw, group="gemini"):
+    if normalize_group(group) != "gemini":
+        return None
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        s = raw.strip().lower()
+        if s in ("", "off", "none", "false"):
+            return None
+        parts = [p.strip() for p in s.split(",") if p.strip()]
+    elif isinstance(raw, (list, tuple)):
+        if not raw:
+            return None
+        parts = list(raw)
+    else:
+        return None
+    vals = []
+    seen = set()
+    for p in parts:
+        try:
+            v = round(float(p), 4)
+        except (TypeError, ValueError):
+            continue
+        if v < 0.0 or v > 1.0 or v in seen:
+            continue
+        seen.add(v)
+        vals.append(v)
+    if not vals:
+        return None
+    vals.sort(reverse=True)
+    return tuple(vals)
+
+
+def format_tier_label(floor):
+    if floor is None:
+        return "exhausted"
+    return "T%.0f%%" % (float(floor) * 100.0)
+
+
+def tier_index_for_eff(eff, stairs):
+    if not stairs:
+        return 0
+    if eff is None:
+        return len(stairs)
+    for i, fl in enumerate(stairs):
+        if eff > fl + 1e-12:
+            return i
+    return len(stairs)
+
+
+def _safe_stage_idx(val, num_stairs):
+    try:
+        idx = int(val)
+    except (TypeError, ValueError):
+        idx = 0
+    return min(max(0, idx), max(0, int(num_stairs) - 1))
+
+
+def is_burn_through(score, burn_through_seconds=STAIR_BURN_THROUGH_SECONDS):
+    if not score or not score.get("known"):
+        return False
+    eff = score.get("effective_frac")
+    if eff is None or float(eff) <= 0.0 or score.get("zero_models"):
+        return False
+    if score.get("bottleneck_window") not in ("5h", "weekly"):
+        return False
+    left_s = int(score.get("bottleneck_reset_left_s") or 0)
+    return 0 < left_s <= int(burn_through_seconds)
+
+
+def reconcile_gemini_stages(state, by_email, stairs, now=None):
+    """Auto-reset gemini_stages entries back to stage 0 when quota genuinely recovers."""
+    if not stairs or not isinstance(state, dict) or not isinstance(by_email, dict):
+        return []
+    stages = state.get("gemini_stages")
+    if not isinstance(stages, dict) or not stages:
+        return []
+    now = now if now is not None else time.time()
+    top_floor = float(stairs[0])
+    resets = []
+    for em_low, entry in list(stages.items()):
+        if not isinstance(entry, dict):
+            continue
+        if _safe_stage_idx(entry.get("stage_idx", 0), len(stairs)) <= 0:
+            continue
+        acct = by_email.get((em_low or "").strip().lower())
+        if not acct:
+            continue
+        s = quota_score(acct, now=now, group="gemini", threshold=top_floor)
+        if not s.get("known"):
+            continue
+        cur_eff = s.get("effective_frac")
+        cur_reset_ts = s.get("bottleneck_reset_ts") or s.get("reset_ts")
+        prev_reset_ts = entry.get("reset_ts")
+        prev_eff = entry.get("last_eff")
+
+        reason = None
+        if cur_eff is not None and cur_eff > top_floor + 1e-12:
+            reason = "eff_above_top"
+        elif (
+            prev_reset_ts is not None
+            and cur_reset_ts is not None
+            and (float(cur_reset_ts) - float(prev_reset_ts)) > STAIR_RECOVERY_RESET_ADVANCE_SECONDS
+        ):
+            reason = "reset_advanced"
+        elif (
+            prev_eff is not None
+            and cur_eff is not None
+            and (float(cur_eff) - float(prev_eff)) >= STAIR_RECOVERY_EFF_JUMP - 1e-9
+        ):
+            reason = "eff_rebound"
+
+        if reason:
+            stages[em_low] = {
+                "stage_idx": 0,
+                "floor": round(top_floor, 4),
+                "reset_ts": cur_reset_ts,
+                "last_eff": None if cur_eff is None else round(float(cur_eff), 4),
+                "updated_at": int(now),
+            }
+            resets.append((em_low, reason))
+    return resets
+
+
+def advance_gemini_stage(state, email, score, stairs, now=None):
+    """Advance gemini_stages[email] ONLY when daemon auto-switches out on Gemini stair floor."""
+    now = now if now is not None else time.time()
+    em_low = (email or "").strip().lower()
+    stages = state.setdefault("gemini_stages", {})
+    cur = stages.get(em_low) if isinstance(stages.get(em_low), dict) else {}
+    cur_idx = _safe_stage_idx(cur.get("stage_idx", 0), len(stairs))
+    eff = score.get("effective_frac") if isinstance(score, dict) else None
+    new_idx = len(stairs) - 1
+    if eff is not None:
+        for i in range(cur_idx + 1, len(stairs)):
+            if stairs[i] < eff - 1e-12:
+                new_idx = i
+                break
+    new_idx = max(cur_idx, new_idx)
+    entry = {
+        "stage_idx": new_idx,
+        "floor": round(float(stairs[new_idx]), 4),
+        "reset_ts": (score.get("bottleneck_reset_ts") or score.get("reset_ts")) if isinstance(score, dict) else None,
+        "last_eff": None if eff is None else round(float(eff), 4),
+        "updated_at": int(now),
+    }
+    stages[em_low] = entry
+    return entry
+
+
+def align_gemini_stage_on_enter(state, email, score, stairs, now=None):
+    """Align gemini_stages[email] downward (higher stage_idx) when daemon auto-switches into a lower-tier account."""
+    if not stairs or not isinstance(state, dict) or not email or not isinstance(score, dict):
+        return None
+    eff = score.get("effective_frac")
+    if eff is None:
+        return None
+    now = now if now is not None else time.time()
+    em_low = email.strip().lower()
+    stages = state.setdefault("gemini_stages", {})
+    cur = stages.get(em_low) if isinstance(stages.get(em_low), dict) else {}
+    cur_idx = _safe_stage_idx(cur.get("stage_idx", 0), len(stairs)) if cur else 0
+    target_idx = min(tier_index_for_eff(eff, stairs), len(stairs) - 1)
+    if target_idx <= cur_idx:
+        return None
+    entry = {
+        "stage_idx": target_idx,
+        "floor": round(float(stairs[target_idx]), 4),
+        "reset_ts": score.get("bottleneck_reset_ts") or score.get("reset_ts"),
+        "last_eff": round(float(eff), 4),
+        "updated_at": int(now),
+    }
+    stages[em_low] = entry
+    return entry
+
+
+def get_account_stage_info(state, email, score, stairs, burn_through_seconds=STAIR_BURN_THROUGH_SECONDS):
+    em_low = (email or "").strip().lower()
+    stages = state.get("gemini_stages") if isinstance(state, dict) else None
+    entry = stages.get(em_low) if isinstance(stages, dict) else None
+    stage_idx = _safe_stage_idx(entry.get("stage_idx", 0), len(stairs)) if isinstance(entry, dict) else 0
+    base_floor = float(stairs[stage_idx])
+    bt = is_burn_through(score, burn_through_seconds=burn_through_seconds)
+    eff_floor = 0.0 if bt else base_floor
+    bn_left = int(score.get("bottleneck_reset_left_s") or 0) if isinstance(score, dict) else 0
+    return {
+        "stage_idx": stage_idx,
+        "stage_label": format_tier_label(base_floor),
+        "base_floor": round(base_floor, 4),
+        "floor": round(eff_floor, 4),
+        "burn_through": bt,
+        "bottleneck_window": score.get("bottleneck_window") if isinstance(score, dict) else None,
+        "bottleneck_reset_ts": score.get("bottleneck_reset_ts") if isinstance(score, dict) else None,
+        "bottleneck_reset_left_s": bn_left,
+        "bottleneck_reset_left_human": format_duration_short(bn_left) if bn_left > 0 else "",
+    }
+
+
+def _tier_active_weekly_ready(score, tier_floor, now):
+    if not score or not score.get("known") or score.get("projected_reset"):
+        return False
+    if not score.get("has_weekly_bucket"):
+        return False
+    wk = score.get("weekly_frac")
+    wk_rts = score.get("weekly_reset_ts")
+    w5h = score.get("w5h_frac")
+    eff = score.get("effective_frac")
+    return bool(
+        wk is not None
+        and (float(tier_floor) < wk < 1.0)
+        and (wk_rts is not None and wk_rts > now)
+        and (w5h is None or w5h > float(tier_floor))
+        and (eff is not None and eff > float(tier_floor))
+    )
+
+
+def pick_healthy_stair(
+    stairs,
+    exclude_email=None,
+    now=None,
+    group="gemini",
+    cooldowns=None,
+    active_eff=None,
+    require_upgrade=False,
+    min_delta=STAIR_MIN_DELTA,
+):
+    now = now if now is not None else time.time()
+    cds = cooldowns if isinstance(cooldowns, dict) else {}
+    excl = (exclude_email or "").strip().lower()
+    top_floor = float(stairs[0])
+    table = []
+    for acct in list_accounts():
+        if not usable(acct):
+            continue
+        score = quota_score(acct, now, group, threshold=top_floor)
+        table.append((acct, score))
+
+    def _eligible_for_tier(acct, s, tier_floor):
+        em = (acct.get("email") or "").lower()
+        if quarantine_left(cds, em, now, group=group) > 0:
+            return False
+        if not s.get("known"):
+            return False
+        eff = s.get("effective_frac")
+        mod_min = s.get("models_min_frac")
+        if eff is None or eff <= float(tier_floor) + 1e-12:
+            return False
+        if mod_min is not None and mod_min <= 0.0:
+            return False
+        return True
+
+    def _stair_rank(item, tier_floor):
+        acct, s = item
+        fresh = 0 if not s["stale"] else 1
+        projected = 1 if s.get("projected_reset") else 0
+        awr = 0 if _tier_active_weekly_ready(s, tier_floor, now) else 1
+        bn_left = int(s.get("bottleneck_reset_left_s") or 0)
+        imminent_key = bn_left if bn_left > 0 else 10**12
+        eff = s["effective_frac"] if s["effective_frac"] is not None else 0.0
+        w5 = s["weekly_5h"] if s["weekly_5h"] is not None else 0.0
+        return (fresh, projected, awr, imminent_key, -eff, -w5)
+
+    def _table_rank(item):
+        acct, s = item
+        em = (acct.get("email") or "").lower()
+        q_left = quarantine_left(cds, em, now, group=group)
+        quarantined = 1 if q_left > 0 else 0
+        if not s.get("known"):
+            return (quarantined, len(stairs) + 1, 1, 1, 1, 10**12, 0.0, 0.0)
+        t_idx = tier_index_for_eff(s.get("effective_frac"), stairs)
+        t_floor = stairs[min(t_idx, len(stairs) - 1)]
+        rk = _stair_rank(item, t_floor)
+        return (quarantined, t_idx) + rk
+
+    table.sort(key=_table_rank)
+
+    pool_tier_floor = None
+    for tier_floor in stairs:
+        if any(_eligible_for_tier(acct, s, tier_floor) for acct, s in table):
+            pool_tier_floor = float(tier_floor)
+            break
+
+    active_tier_idx = tier_index_for_eff(active_eff, stairs) if (require_upgrade and active_eff is not None) else None
+    for tier_floor in stairs:
+        candidates = []
+        for acct, s in table:
+            em = (acct.get("email") or "").lower()
+            if excl and em == excl:
+                continue
+            if not _eligible_for_tier(acct, s, tier_floor):
+                continue
+            if require_upgrade and active_eff is not None:
+                eff = s.get("effective_frac")
+                cand_tier_idx = tier_index_for_eff(eff, stairs)
+                if not ((cand_tier_idx < active_tier_idx) or ((eff - active_eff) >= float(min_delta) - 1e-9)):
+                    continue
+            candidates.append((acct, s))
+        if candidates:
+            candidates.sort(key=lambda item: _stair_rank(item, tier_floor))
+            picked_acct, picked_score = candidates[0]
+            return picked_acct, picked_score, table, pool_tier_floor, float(tier_floor)
+
+    return None, None, table, pool_tier_floor, None
+
+
+def describe_table(
+    table,
+    desktop_email,
+    cli_email,
+    cooldowns=None,
+    now=None,
+    threshold=0.15,
+    group=None,
+    stairs=None,
+    gemini_stages=None,
+    burn_through_seconds=STAIR_BURN_THROUGH_SECONDS,
+):
     now = now if now is not None else time.time()
     cds = cooldowns if isinstance(cooldowns, dict) else {}
     d_low = (desktop_email or "").strip().lower()
     c_low = (cli_email or "").strip().lower()
+    stages_map = gemini_stages if isinstance(gemini_stages, dict) else {}
     rows = []
     for acct, s in table:
         em = acct.get("email") or ""
@@ -871,9 +1208,32 @@ def describe_table(table, desktop_email, cli_email, cooldowns=None, now=None, th
         q_left = quarantine_left(cds, em_low, now, group=group)
         r_left = int(s.get("reset_left_s") or 0)
         bn_left = int(s.get("bottleneck_reset_left_s") or 0)
-        below = bool(s.get("known") and not _above_threshold(s.get("effective_frac"), threshold))
+        stair_extra = None
+        if stairs:
+            eff = s.get("effective_frac")
+            t_idx = tier_index_for_eff(eff, stairs)
+            t_floor = stairs[t_idx] if t_idx < len(stairs) else None
+            st_entry = stages_map.get(em_low) if isinstance(stages_map.get(em_low), dict) else {}
+            st_idx = _safe_stage_idx(st_entry.get("stage_idx", 0), len(stairs)) if st_entry else 0
+            st_floor = float(stairs[st_idx])
+            bt = is_burn_through(s, burn_through_seconds=burn_through_seconds)
+            eff_floor = 0.0 if bt else round(st_floor, 4)
+            stair_extra = {
+                "tier_idx": t_idx,
+                "tier_floor": None if t_floor is None else round(float(t_floor), 4),
+                "tier_label": format_tier_label(t_floor),
+                "stage_idx": st_idx,
+                "stage_floor": round(st_floor, 4),
+                "stage_label": format_tier_label(st_floor),
+                "burn_through": bt,
+                "effective_floor": eff_floor,
+            }
+            row_threshold = eff_floor
+        else:
+            row_threshold = threshold
+        below = bool(s.get("known") and not _above_threshold(s.get("effective_frac"), row_threshold))
         lock_left = max(q_left, r_left if below else 0)
-        rows.append({
+        row = {
             "email": em,
             "is_desktop_account": bool(d_low) and em_low == d_low,
             "is_cli_account": bool(c_low) and em_low == c_low,
@@ -895,5 +1255,8 @@ def describe_table(table, desktop_email, cli_email, cooldowns=None, now=None, th
             "below_threshold": below,
             "stale": s["stale"],
             "group": s.get("group_name"),
-        })
+        }
+        if stair_extra is not None:
+            row.update(stair_extra)
+        rows.append(row)
     return rows

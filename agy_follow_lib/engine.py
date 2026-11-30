@@ -18,6 +18,9 @@ from .config import (
     MIN_QUARANTINE_SECONDS,
     MIN_SWITCH_INTERVAL_ERROR,
     MIN_SWITCH_INTERVAL_THRESHOLD,
+    STAIR_BURN_THROUGH_SECONDS,
+    STAIR_DEBOUNCE_SECONDS,
+    STAIR_MIN_DELTA,
     acquire_lock,
     get_paths,
     is_account_allowed,
@@ -30,17 +33,24 @@ from .config import (
 from .monitor import is_desktop_busy, scan_logs_for_quota_errors
 from .quota import (
     account_cooldown_until_set,
+    advance_gemini_stage,
+    align_gemini_stage_on_enter,
     describe_table,
     format_duration_short,
+    format_tier_label,
+    get_account_stage_info,
     infer_429_group,
     list_accounts,
     normalize_group,
+    parse_stair_thresholds,
     pick_healthy,
+    pick_healthy_stair,
     pick_rotate_candidate,
     prune_cooldowns,
     quarantine_left,
     quota_score,
     reconcile_cooldowns,
+    reconcile_gemini_stages,
     set_account_cooldown,
     tools_active_account,
     usable,
@@ -135,15 +145,35 @@ def run_jit(args):
             now = time.time()
             state = load_state()
             by_email = {(a.get("email") or "").lower(): a for a in list_accounts()}
-            healed = reconcile_cooldowns(state, by_email, args.group, args.threshold, now=now)
+            jit_stairs = parse_stair_thresholds(getattr(args, "stair_thresholds", None), group=args.group)
+            jit_burn_s = int(getattr(args, "burn_through_seconds", STAIR_BURN_THROUGH_SECONDS))
+            jit_stair_enabled = bool(jit_stairs)
+            jit_threshold = jit_stairs[0] if jit_stair_enabled else args.threshold
+            healed = reconcile_cooldowns(state, by_email, args.group, jit_threshold, now=now, stairs=jit_stairs)
             cds = state.get("account_cooldowns") or {}
+            stage_resets = reconcile_gemini_stages(state, by_email, jit_stairs, now=now) if jit_stair_enabled else []
             if healed:
                 log("COOLDOWN_RECONCILE %s" % ", ".join("%s:%s" % (em, act) for em, act in healed))
+            if stage_resets:
+                log("STAIR_STAGE_RESET %s" % ", ".join("%s:%s" % (em, act) for em, act in stage_resets))
+            if healed or stage_resets:
                 save_state(state)
             cur_acct = by_email.get((cli_email or "").lower())
-            cur_score = quota_score(cur_acct, now=now, group=args.group, threshold=args.threshold) if cur_acct else _empty_score()
+            cur_score = quota_score(cur_acct, now=now, group=args.group, threshold=jit_threshold) if cur_acct else _empty_score()
             cur_eff = cur_score.get("effective_frac")
-            cur_below = bool(cur_score["known"] and cur_eff is not None and cur_eff <= args.threshold)
+            if jit_stair_enabled:
+                cur_floor = float(
+                    get_account_stage_info(
+                        state,
+                        cli_email,
+                        cur_score,
+                        jit_stairs,
+                        burn_through_seconds=jit_burn_s,
+                    )["floor"]
+                )
+            else:
+                cur_floor = float(args.threshold)
+            cur_below = bool(cur_score["known"] and cur_eff is not None and cur_eff <= cur_floor)
             healthy = bool(
                 cli_email
                 and is_account_allowed(cli_email)
@@ -153,14 +183,24 @@ def run_jit(args):
                 and not cur_below
             )
             if not healthy:
-                picked, _, _ = pick_healthy(
-                    args.threshold,
-                    exclude_email=cli_email,
-                    now=now,
-                    group=args.group,
-                    cooldowns=cds,
-                    allow_fallback=False,
-                )
+                if jit_stair_enabled:
+                    picked, picked_score, _, _, _ = pick_healthy_stair(
+                        jit_stairs,
+                        exclude_email=cli_email,
+                        now=now,
+                        group=args.group,
+                        cooldowns=cds,
+                        require_upgrade=False,
+                    )
+                else:
+                    picked, picked_score, _ = pick_healthy(
+                        args.threshold,
+                        exclude_email=cli_email,
+                        now=now,
+                        group=args.group,
+                        cooldowns=cds,
+                        allow_fallback=False,
+                    )
                 if picked is not None:
                     ok, res = _safe_sync_cli_only(
                         picked,
@@ -170,6 +210,9 @@ def run_jit(args):
                         force=False,
                     )
                     if ok:
+                        if jit_stair_enabled:
+                            if align_gemini_stage_on_enter(state, picked.get("email"), picked_score, jit_stairs, now=now):
+                                save_state(state)
                         log(
                             "JIT_CLI_SYNC %s -> %s (hub_reload=%s)"
                             % (cli_email, picked.get("email"), "yes" if res.get("hub_reload") else "no")
@@ -200,7 +243,10 @@ def evaluate_pool_once(args, state, now=None, dry_run=False, init_log_eof=True, 
     now = now if now is not None else time.time()
     cli_only = bool(getattr(args, "cli_only", False))
     extra_logs = getattr(args, "extra_log", None) or []
-    score_threshold = args.threshold
+    stairs = parse_stair_thresholds(getattr(args, "stair_thresholds", None), group=args.group)
+    burn_through_s = int(getattr(args, "burn_through_seconds", STAIR_BURN_THROUGH_SECONDS))
+    stair_enabled = bool(stairs)
+    score_threshold = stairs[0] if stair_enabled else args.threshold
 
     cli_email, cli_src = cli_identity()
     work_state = copy.deepcopy(state) if dry_run else state
@@ -212,10 +258,14 @@ def evaluate_pool_once(args, state, now=None, dry_run=False, init_log_eof=True, 
         args.group,
         score_threshold,
         now=now,
+        stairs=stairs if stair_enabled else None,
     )
     cds = work_state.get("account_cooldowns") or {}
     if healed and not dry_run:
         log("COOLDOWN_RECONCILE %s" % ", ".join("%s:%s" % (em, act) for em, act in healed))
+    stage_resets = reconcile_gemini_stages(work_state, by_email, stairs, now=now) if stair_enabled else []
+    if stage_resets and not dry_run:
+        log("STAIR_STAGE_RESET %s" % ", ".join("%s:%s" % (em, act) for em, act in stage_resets))
 
     if cli_only:
         desktop_acct, desktop_reason, desktop_meta = None, "", {"reason_code": "cli_only"}
@@ -268,13 +318,31 @@ def evaluate_pool_once(args, state, now=None, dry_run=False, init_log_eof=True, 
     )
 
     active_score = quota_score(score_acct, now=now, group=args.group, threshold=score_threshold) if score_acct else _empty_score()
-    _p, _ps, full_table = pick_healthy(
-        args.threshold,
-        exclude_email=None,
-        now=now,
-        group=args.group,
-        cooldowns=cds,
-    )
+    if stair_enabled:
+        active_stage = get_account_stage_info(
+            work_state,
+            active_email,
+            active_score,
+            stairs,
+            burn_through_seconds=burn_through_s,
+        )
+        _, _, full_table, pool_tier_floor, _ = pick_healthy_stair(
+            stairs,
+            exclude_email=None,
+            now=now,
+            group=args.group,
+            cooldowns=cds,
+        )
+    else:
+        active_stage = None
+        pool_tier_floor = None
+        _p, _ps, full_table = pick_healthy(
+            args.threshold,
+            exclude_email=None,
+            now=now,
+            group=args.group,
+            cooldowns=cds,
+        )
 
     decision = "pool_keep"
     target_acct = active_acct
@@ -309,6 +377,7 @@ def evaluate_pool_once(args, state, now=None, dry_run=False, init_log_eof=True, 
             if any(abs(u - hit_until) <= 120 for u in prev_untils):
                 delayed_from_prev_reset = True
 
+        grace_floor = pool_tier_floor if (stair_enabled and pool_tier_floor is not None) else score_threshold
         desktop_reload_grace = bool(
             aff_low
             and aff_low == to_last
@@ -316,7 +385,7 @@ def evaluate_pool_once(args, state, now=None, dry_run=False, init_log_eof=True, 
             and hit.get("source") == "desktop"
             and aff_score["known"]
             and aff_score.get("effective_frac") is not None
-            and aff_score["effective_frac"] > score_threshold
+            and aff_score["effective_frac"] > grace_floor
         )
 
         if same_as_from or delayed_from_prev_reset or desktop_reload_grace:
@@ -329,12 +398,23 @@ def evaluate_pool_once(args, state, now=None, dry_run=False, init_log_eof=True, 
                 save_state(work_state)
         else:
             norm_target = normalize_group(args.group)
+            if stair_enabled:
+                aff_stage = get_account_stage_info(
+                    work_state,
+                    affected,
+                    aff_score,
+                    stairs,
+                    burn_through_seconds=burn_through_s,
+                )
+                infer_threshold = float(aff_stage["floor"])
+            else:
+                infer_threshold = float(score_threshold)
             inferred_group, _match_reason = infer_429_group(
                 aff_acct,
                 args.group,
                 hit.get("reset_secs"),
                 now,
-                threshold=float(score_threshold),
+                threshold=infer_threshold,
                 line_summary=hit.get("line_summary") or "",
             )
             inferred_score = (
@@ -408,14 +488,24 @@ def evaluate_pool_once(args, state, now=None, dry_run=False, init_log_eof=True, 
                             )
                             save_state(work_state)
             else:
-                picked, _, _ = pick_healthy(
-                    args.threshold,
-                    exclude_email=affected,
-                    now=now,
-                    group=args.group,
-                    cooldowns=cds,
-                    allow_fallback=False,
-                )
+                if stair_enabled:
+                    picked, picked_score, _, _, _ = pick_healthy_stair(
+                        stairs,
+                        exclude_email=affected,
+                        now=now,
+                        group=args.group,
+                        cooldowns=cds,
+                        require_upgrade=False,
+                    )
+                else:
+                    picked, picked_score, _ = pick_healthy(
+                        args.threshold,
+                        exclude_email=affected,
+                        now=now,
+                        group=args.group,
+                        cooldowns=cds,
+                        allow_fallback=False,
+                    )
                 if picked is not None:
                     target_acct = picked
                     decision = "quota_error_429_switch"
@@ -438,6 +528,9 @@ def evaluate_pool_once(args, state, now=None, dry_run=False, init_log_eof=True, 
                         if not ok:
                             decision = "switch_failed"
                             save_state(work_state)
+                        elif stair_enabled:
+                            if align_gemini_stage_on_enter(work_state, picked.get("email"), picked_score, stairs, now=now):
+                                save_state(work_state)
                 else:
                     decision = "pool_exhausted"
                     note = "检测到 429 额度错误，但池中无其他未隔离健康账号"
@@ -448,49 +541,83 @@ def evaluate_pool_once(args, state, now=None, dry_run=False, init_log_eof=True, 
     elif schema_drift:
         decision = "schema_drift_hold"
         note = desktop_reason or "accounts.json 结构异常，暂不切换"
-        if healed and not dry_run:
+        if (healed or stage_resets) and not dry_run:
             save_state(work_state)
     else:
         a_quarantined = quarantine_left(cds, active_email, now, group=args.group) > 0
         a_unusable = (active_acct is None) or (not usable(active_acct))
         a_eff = active_score.get("effective_frac")
         a_models_min = active_score.get("models_min_frac")
-        a_below = bool(active_score["known"] and a_eff is not None and a_eff <= float(args.threshold))
+        effective_floor = float(active_stage["floor"]) if stair_enabled else float(args.threshold)
+        a_below = bool(active_score["known"] and a_eff is not None and a_eff <= effective_floor)
 
         if a_unusable or a_quarantined or a_below:
-            urgent = (
-                a_unusable
-                or a_quarantined
-                or bool(
-                    active_score["known"]
-                    and (
-                        (a_eff is not None and a_eff <= args.urgent_threshold)
-                        or (a_models_min is not None and a_models_min <= 0.0)
-                    )
+            is_zero_depleted = bool(
+                active_score["known"]
+                and (
+                    (a_eff is not None and a_eff <= 0.0)
+                    or (a_models_min is not None and a_models_min <= 0.0)
                 )
             )
-            picked, picked_score, _ = pick_healthy(
-                args.threshold,
-                exclude_email=active_email,
-                now=now,
-                group=args.group,
-                cooldowns=cds,
-                allow_fallback=False,
-            )
-            if (
-                picked is not None
-                and (not a_unusable)
-                and (not a_quarantined)
-                and picked_score["known"]
-                and active_score["known"]
-                and (picked_score.get("effective_frac") or 0.0) <= (a_eff or 0.0)
-                and (picked_score.get("effective_frac") or 0.0) <= args.threshold
-            ):
-                picked = None
+            if stair_enabled:
+                urgent = a_unusable or a_quarantined or is_zero_depleted
+                is_stair_step = bool(
+                    (not a_unusable)
+                    and (not a_quarantined)
+                    and (not is_zero_depleted)
+                    and a_below
+                )
+                picked, picked_score, _, _, _picked_tier_floor = pick_healthy_stair(
+                    stairs,
+                    exclude_email=active_email,
+                    now=now,
+                    group=args.group,
+                    cooldowns=cds,
+                    active_eff=a_eff,
+                    require_upgrade=is_stair_step,
+                    min_delta=STAIR_MIN_DELTA,
+                )
+            else:
+                urgent = (
+                    a_unusable
+                    or a_quarantined
+                    or bool(
+                        active_score["known"]
+                        and (
+                            (a_eff is not None and a_eff <= args.urgent_threshold)
+                            or (a_models_min is not None and a_models_min <= 0.0)
+                        )
+                    )
+                )
+                is_stair_step = False
+                picked, picked_score, _ = pick_healthy(
+                    args.threshold,
+                    exclude_email=active_email,
+                    now=now,
+                    group=args.group,
+                    cooldowns=cds,
+                    allow_fallback=False,
+                )
+                if (
+                    picked is not None
+                    and (not a_unusable)
+                    and (not a_quarantined)
+                    and picked_score["known"]
+                    and active_score["known"]
+                    and (picked_score.get("effective_frac") or 0.0) <= (a_eff or 0.0)
+                    and (picked_score.get("effective_frac") or 0.0) <= args.threshold
+                ):
+                    picked = None
 
             if picked is None:
                 decision = "pool_exhausted"
-                note = active_reason or "当前账号额度低于阈值，但池中无更健康账号"
+                if stair_enabled:
+                    note = active_reason or (
+                        "当前账号触发阶梯下限 %.0f%%，但池中无更高档或至少高 %.0f%% 的健康候选"
+                        % (effective_floor * 100, STAIR_MIN_DELTA * 100)
+                    )
+                else:
+                    note = active_reason or "当前账号额度低于阈值，但池中无更健康账号"
                 _log_pool_exhausted(work_state, args.group, active_email, note, now, dry_run)
                 if not dry_run:
                     work_state.pop("pending_switch", None)
@@ -533,7 +660,7 @@ def evaluate_pool_once(args, state, now=None, dry_run=False, init_log_eof=True, 
                         prev_cds = copy.deepcopy(work_state.get("account_cooldowns"))
                         q_s = 0
                         if active_email:
-                            q_s = _quarantine_secs_from_score(active_score, now)
+                            q_s = STAIR_DEBOUNCE_SECONDS if is_stair_step else _quarantine_secs_from_score(active_score, now)
                             set_account_cooldown(
                                 work_state,
                                 active_email,
@@ -562,7 +689,38 @@ def evaluate_pool_once(args, state, now=None, dry_run=False, init_log_eof=True, 
                             else:
                                 work_state["account_cooldowns"] = prev_cds
                             decision = "switch_failed"
-                            if healed:
+                            if healed or stage_resets:
+                                save_state(work_state)
+                        elif stair_enabled:
+                            advanced = False
+                            if a_below and (not a_unusable) and (not a_quarantined):
+                                new_stage = advance_gemini_stage(
+                                    work_state,
+                                    active_email,
+                                    active_score,
+                                    stairs,
+                                    now=now,
+                                )
+                                advanced = True
+                                log(
+                                    "STAIR_STEP_OUT from=%s to=%s eff=%s next_stage=%s(%.0f%%) debounce=%ds"
+                                    % (
+                                        active_email,
+                                        picked.get("email"),
+                                        a_eff,
+                                        format_tier_label(new_stage["floor"]),
+                                        new_stage["floor"] * 100,
+                                        q_s if active_email else 0,
+                                    )
+                                )
+                            aligned = align_gemini_stage_on_enter(
+                                work_state,
+                                picked.get("email"),
+                                picked_score,
+                                stairs,
+                                now=now,
+                            )
+                            if advanced or aligned:
                                 save_state(work_state)
         else:
             in_sync_cli = (
@@ -637,6 +795,7 @@ def evaluate_pool_once(args, state, now=None, dry_run=False, init_log_eof=True, 
         "stale": active_score["stale"],
     }
     cds = work_state.get("account_cooldowns") or {}
+    gemini_stages = copy.deepcopy(work_state.get("gemini_stages") or {}) if stair_enabled else {}
     status = {
         "ok": True,
         "mode": args.mode,
@@ -655,6 +814,12 @@ def evaluate_pool_once(args, state, now=None, dry_run=False, init_log_eof=True, 
         "threshold": args.threshold,
         "urgent_threshold": args.urgent_threshold,
         "quota_group": args.group,
+        "stair_enabled": stair_enabled,
+        "stair_thresholds": [round(float(x), 4) for x in stairs] if stair_enabled else None,
+        "pool_tier": format_tier_label(pool_tier_floor) if stair_enabled else None,
+        "pool_tier_floor": pool_tier_floor if stair_enabled else None,
+        "active_stage": active_stage,
+        "gemini_stages": gemini_stages if stair_enabled else None,
         "active_quota": score_summary,
         "desktop_quota": score_summary,
         "cooldowns": cds,
@@ -667,6 +832,9 @@ def evaluate_pool_once(args, state, now=None, dry_run=False, init_log_eof=True, 
             now=now,
             threshold=score_threshold,
             group=args.group,
+            stairs=stairs if stair_enabled else None,
+            gemini_stages=gemini_stages if stair_enabled else None,
+            burn_through_seconds=burn_through_s,
         ),
         "note": note or None,
     }
@@ -773,20 +941,46 @@ def _print_check(status):
             print("桌面端额度     : weekly_5h=%s models_min=%s effective=%s zero=%s" % (
                 dq.get("weekly_5h"), dq.get("models_min_frac"), dq.get("effective_frac"), dq.get("zero_models"),
             ))
+    stair_enabled = bool(status.get("stair_enabled"))
+    if stair_enabled:
+        ast = status.get("active_stage") or {}
+        print("阶梯水位       : pool_tier=%s  stage=%s  floor=%.0f%%  burn_through=%s" % (
+            status.get("pool_tier") or "exhausted",
+            ast.get("stage_label") or "-",
+            float(ast.get("floor") or 0.0) * 100,
+            "是" if ast.get("burn_through") else "否",
+        ))
     pool_rows = status.get("pool") or []
     if pool_rows:
-        print("额度池 (%s)    : 阈值=%.0f%%" % (status.get("quota_group"), (status.get("threshold") or 0) * 100))
+        if stair_enabled:
+            stairs_desc = "/".join("%.0f%%" % (float(x) * 100) for x in (status.get("stair_thresholds") or []))
+            print("额度池 (%s)    : 阶梯=[%s]  pool_tier=%s" % (
+                status.get("quota_group"), stairs_desc, status.get("pool_tier") or "exhausted",
+            ))
+        else:
+            print("额度池 (%s)    : 阈值=%.0f%%" % (status.get("quota_group"), (status.get("threshold") or 0) * 100))
         for row in pool_rows:
             marks = []
             if row.get("is_desktop_account"):
                 marks.append("桌面端")
             if row.get("is_cli_account"):
                 marks.append("CLI")
+            if stair_enabled:
+                t_lbl = row.get("tier_label") or ""
+                s_lbl = row.get("stage_label") or ""
+                if t_lbl:
+                    marks.append(t_lbl if (not s_lbl or s_lbl == t_lbl) else "%s(档:%s)" % (t_lbl, s_lbl))
+                if row.get("burn_through"):
+                    marks.append("直烧")
             if row.get("quarantine_left_s"):
                 q_s = int(row["quarantine_left_s"])
                 marks.append("隔离%ds(%s)" % (q_s, format_duration_short(q_s) or ("%ds" % q_s)))
                 if row.get("below_threshold") and (row.get("reset_left_s") or 0) > q_s:
                     marks.append("待重置%s(%ds)" % (row.get("reset_left_human"), row["reset_left_s"]))
+            elif stair_enabled and row.get("bottleneck_reset_left_human"):
+                win_tag = row.get("bottleneck_window") or ""
+                win_prefix = "wk" if win_tag == "weekly" else (win_tag or "rst")
+                marks.append("%s剩%s" % (win_prefix, row["bottleneck_reset_left_human"]))
             elif row.get("below_threshold"):
                 if row.get("reset_left_s"):
                     marks.append("待重置%s(%ds)" % (row.get("reset_left_human"), row["reset_left_s"]))
@@ -877,7 +1071,9 @@ def _handle_rotate(args):
         state = load_state()
         cli_email, _ = cli_identity()
         by_email = {(a.get("email") or "").lower(): a for a in list_accounts()}
-        healed = reconcile_cooldowns(state, by_email, args.group, args.threshold, now=now)
+        rot_stairs = parse_stair_thresholds(getattr(args, "stair_thresholds", None), group=args.group)
+        rot_threshold = rot_stairs[0] if rot_stairs else args.threshold
+        healed = reconcile_cooldowns(state, by_email, args.group, rot_threshold, now=now, stairs=rot_stairs)
         cds = state.get("account_cooldowns") or {}
         if healed:
             log("COOLDOWN_RECONCILE %s" % ", ".join("%s:%s" % (em, act) for em, act in healed))
@@ -959,6 +1155,15 @@ def _handle_rotate(args):
             cooldowns=cds,
             gemini_guard=True,
         )
+        if best is None and rot_stairs:
+            best, _best_score, table, _, _ = pick_healthy_stair(
+                rot_stairs,
+                exclude_email=cur_email,
+                now=now,
+                group="gemini",
+                cooldowns=cds,
+                require_upgrade=False,
+            )
         if best is None:
             payload = {
                 "ok": False,
@@ -1178,6 +1383,8 @@ def build_parser():
     ap.add_argument("--source", choices=["classic", "auto", "agy-binding", "target"], default=None)
     ap.add_argument("--group", default="gemini", help="监控额度分组（默认 gemini）")
     ap.add_argument("--threshold", type=float, default=0.15, help="百分比切换阈值（默认 0.15）")
+    ap.add_argument("--stair-thresholds", default="0.20,0.10,0.05,0.00", help="Gemini 阶梯递减水位（逗号分隔降序，传 off 关闭）")
+    ap.add_argument("--burn-through-seconds", type=int, default=STAIR_BURN_THROUGH_SECONDS, help="瓶颈重置临期直烧窗口秒数（默认 7200）")
     ap.add_argument("--urgent-threshold", type=float, default=0.05, help="紧急无视忙碌阈值（默认 0.05）")
     ap.add_argument("--poll-seconds", type=float, default=3.0, help="watch 模式日志轮询周期（秒）")
     ap.add_argument("--quota-poll-seconds", type=float, default=30.0, help="watch 模式全量额度巡检周期（秒）")

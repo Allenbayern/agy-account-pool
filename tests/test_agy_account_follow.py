@@ -1014,6 +1014,494 @@ class TestAgyAccountPool(unittest.TestCase):
         self.assertEqual(quota.quarantine_left(state_b, "acct1@example.com", now=now, group="gemini"), 0)
         self.assertGreater(quota.quarantine_left(state_b, "acct1@example.com", now=now, group="claude"), 0)
 
+    def test_27_gemini_stair_cycle_and_short_debounce_only(self):
+        now = int(time.time())
+        future_weekly_iso = _dt.datetime.fromtimestamp(now + 4 * 86400, tz=_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        future_5h_iso = _dt.datetime.fromtimestamp(now + 5 * 3600, tz=_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        def _mk(aid, email, frac):
+            a = _acct_payload(aid, email, w5h=frac, weekly=frac, gem_pct=int(round(frac * 100)), now=now)
+            a["quota"]["quota_groups"][0]["buckets"][0]["reset_time"] = future_weekly_iso
+            a["quota"]["quota_groups"][0]["buckets"][1]["reset_time"] = future_5h_iso
+            for m in a["quota"]["models"]:
+                if "gemini" in m["name"] and "argon" not in m["name"]:
+                    m["reset_time"] = future_weekly_iso
+            return a
+
+        # 1) Step out at 0.18 (<= 0.20) -> advances stage_idx to 1 (T10%), 300s debounce only
+        a1 = _mk("id-1", "acct1@example.com", 0.18)
+        a2 = _mk("id-2", "acct2@example.com", 0.50)
+        self._write_custom_pool([a1, a2], desktop_id="id-1")
+        switcher.sync_cli_only(a1, no_reload=True, sync_cursor_flag=False, force=True)
+
+        state = {}
+        args = self._args(stair_thresholds="0.20,0.10,0.05,0.00")
+        st1 = engine.evaluate_pool_once(args, state, now=now, dry_run=False)
+        self.assertEqual(st1["decision"], "threshold_idle")
+        self.assertEqual(st1["target_account"], "acct2@example.com")
+        self.assertEqual(quota.quarantine_left(state, "acct1@example.com", now=now, group="gemini"), 300)
+        stg1 = state["gemini_stages"]["acct1@example.com"]
+        self.assertEqual(stg1["stage_idx"], 1)
+        self.assertEqual(stg1["floor"], 0.10)
+
+        # 2) Fast drop: acct1 drops to 0.08 -> wait past 300s debounce, switch back from acct2 (0.19) or test fast skip
+        # Put acct1 at 0.08 (stage_idx=0) -> skips T10% directly to T5% (stage_idx=2)
+        a1_fast = _mk("id-1", "acct1@example.com", 0.08)
+        a2_hi = _mk("id-2", "acct2@example.com", 0.15)
+        self._write_custom_pool([a1_fast, a2_hi], desktop_id="id-1")
+        switcher.sync_cli_only(a1_fast, no_reload=True, sync_cursor_flag=False, force=True)
+        state_fast = {}
+        st_fast = engine.evaluate_pool_once(args, state_fast, now=now + 400, dry_run=False)
+        self.assertEqual(st_fast["decision"], "threshold_idle")
+        self.assertEqual(st_fast["target_account"], "acct2@example.com")
+        self.assertEqual(state_fast["gemini_stages"]["acct1@example.com"]["stage_idx"], 2)
+        self.assertEqual(state_fast["gemini_stages"]["acct1@example.com"]["floor"], 0.05)
+        self.assertEqual(quota.quarantine_left(state_fast, "acct1@example.com", now=now + 400, group="gemini"), 300)
+
+        # 3) Continue cycle on acct1: stage_idx=1 (floor 0.10) -> drops to 0.09 -> steps to stage_idx=2 (0.05) -> drops to 0.04 -> stage_idx=3 (0.00) -> 0.00 urgent full lock
+        a1_10 = _mk("id-1", "acct1@example.com", 0.09)
+        a2_15 = _mk("id-2", "acct2@example.com", 0.15)
+        self._write_custom_pool([a1_10, a2_15], desktop_id="id-1")
+        switcher.sync_cli_only(a1_10, no_reload=True, sync_cursor_flag=False, force=True)
+        state_c = {
+            "gemini_stages": {"acct1@example.com": {"stage_idx": 1, "floor": 0.10, "reset_ts": now + 4 * 86400, "last_eff": 0.18, "updated_at": now}}
+        }
+        st_c1 = engine.evaluate_pool_once(args, state_c, now=now + 1000, dry_run=False)
+        self.assertEqual(st_c1["decision"], "threshold_idle")
+        self.assertEqual(state_c["gemini_stages"]["acct1@example.com"]["stage_idx"], 2)
+        self.assertEqual(state_c["gemini_stages"]["acct1@example.com"]["floor"], 0.05)
+
+        a1_04 = _mk("id-1", "acct1@example.com", 0.04)
+        a2_08 = _mk("id-2", "acct2@example.com", 0.08)
+        self._write_custom_pool([a1_04, a2_08], desktop_id="id-1")
+        switcher.sync_cli_only(a1_04, no_reload=True, sync_cursor_flag=False, force=True)
+        st_c2 = engine.evaluate_pool_once(args, state_c, now=now + 2000, dry_run=False)
+        self.assertEqual(st_c2["decision"], "threshold_idle")
+        self.assertEqual(state_c["gemini_stages"]["acct1@example.com"]["stage_idx"], 3)
+        self.assertEqual(state_c["gemini_stages"]["acct1@example.com"]["floor"], 0.00)
+        self.assertEqual(quota.quarantine_left(state_c, "acct1@example.com", now=now + 2000, group="gemini"), 300)
+
+        # At 0.00 (or models_min <= 0), urgent=True and full reset_time lock is written
+        a1_zero = _mk("id-1", "acct1@example.com", 0.0)
+        self._write_custom_pool([a1_zero, a2_08], desktop_id="id-1")
+        switcher.sync_cli_only(a1_zero, no_reload=True, sync_cursor_flag=False, force=True)
+        st_c3 = engine.evaluate_pool_once(args, state_c, now=now + 3000, dry_run=False)
+        self.assertEqual(st_c3["decision"], "threshold_urgent")
+        self.assertGreater(quota.quarantine_left(state_c, "acct1@example.com", now=now + 3000, group="gemini"), 3 * 86400)
+
+    def test_28_gemini_stair_same_tier_priority_order(self):
+        now = int(time.time())
+        stairs = (0.20, 0.10, 0.05, 0.00)
+
+        def _mk(aid, email, w5h, weekly, obs_ts, reset_offset_s):
+            a = _acct_payload(aid, email, w5h=w5h, weekly=weekly, gem_pct=int(min(w5h, weekly) * 100), now=obs_ts)
+            wk_iso = _dt.datetime.fromtimestamp(now + reset_offset_s, tz=_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            h5_iso = _dt.datetime.fromtimestamp(now + min(reset_offset_s, 14400), tz=_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            a["quota"]["quota_groups"][0]["buckets"][0]["reset_time"] = wk_iso
+            a["quota"]["quota_groups"][0]["buckets"][1]["reset_time"] = h5_iso
+            return a
+
+        # 1) Fresh snapshot beats stale even if stale has higher quota & active_weekly_ready
+        a_stale = _mk("id-1", "stale@example.com", 0.90, 0.80, now - 15 * 3600, 3 * 3600)
+        a_fresh_untouched = _mk("id-2", "freshfull@example.com", 1.0, 1.0, now, 5 * 86400)
+        self._write_custom_pool([a_stale, a_fresh_untouched])
+        p1, _, _, pool_tier1, _ = quota.pick_healthy_stair(stairs, now=now)
+        self.assertEqual(pool_tier1, 0.20)
+        self.assertEqual(p1["email"], "freshfull@example.com")
+
+        # 2) active_weekly_ready beats untouched 100%
+        a_active = _mk("id-3", "active@example.com", 0.90, 0.60, now, 4 * 86400)
+        self._write_custom_pool([a_fresh_untouched, a_active])
+        p2, _, _, _, _ = quota.pick_healthy_stair(stairs, now=now)
+        self.assertEqual(p2["email"], "active@example.com")
+
+        # 3) Among active_weekly_ready, closer reset wins (imminent first)
+        a_closer = _mk("id-4", "closer@example.com", 0.80, 0.45, now, 5400)
+        self._write_custom_pool([a_active, a_closer])
+        p3, _, _, _, _ = quota.pick_healthy_stair(stairs, now=now)
+        self.assertEqual(p3["email"], "closer@example.com")
+
+        # 4) Same reset closeness -> higher effective_frac wins
+        a_higher_same_reset = _mk("id-5", "higher@example.com", 0.80, 0.75, now, 5400)
+        self._write_custom_pool([a_closer, a_higher_same_reset])
+        p4, _, _, _, _ = quota.pick_healthy_stair(stairs, now=now)
+        self.assertEqual(p4["email"], "higher@example.com")
+
+    def test_29_gemini_stair_recovery_auto_reset(self):
+        now = int(time.time())
+        base_reset = now + 10000
+        stairs = (0.20, 0.10, 0.05, 0.00)
+
+        def _mk(eff, reset_ts):
+            a = _acct_payload("id-1", "acct1@example.com", w5h=eff, weekly=eff, gem_pct=int(round(eff * 100)), now=now)
+            iso = _dt.datetime.fromtimestamp(reset_ts, tz=_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            a["quota"]["quota_groups"][0]["buckets"][0]["reset_time"] = iso
+            a["quota"]["quota_groups"][0]["buckets"][1]["reset_time"] = iso
+            return a
+
+        # Condition A: eff > 0.20 resets stage_idx back to 0
+        st_a = {"gemini_stages": {"acct1@example.com": {"stage_idx": 2, "floor": 0.05, "reset_ts": base_reset, "last_eff": 0.08, "updated_at": now - 100}}}
+        res_a = quota.reconcile_gemini_stages(st_a, {"acct1@example.com": _mk(0.25, base_reset)}, stairs, now=now)
+        self.assertEqual(res_a, [("acct1@example.com", "eff_above_top")])
+        self.assertEqual(st_a["gemini_stages"]["acct1@example.com"]["stage_idx"], 0)
+        self.assertEqual(st_a["gemini_stages"]["acct1@example.com"]["floor"], 0.20)
+
+        # Condition B: bottleneck reset_ts advanced > 600s resets stage_idx back to 0
+        st_b = {"gemini_stages": {"acct1@example.com": {"stage_idx": 2, "floor": 0.05, "reset_ts": base_reset, "last_eff": 0.08, "updated_at": now - 100}}}
+        res_b = quota.reconcile_gemini_stages(st_b, {"acct1@example.com": _mk(0.08, base_reset + 700)}, stairs, now=now)
+        self.assertEqual(res_b, [("acct1@example.com", "reset_advanced")])
+        self.assertEqual(st_b["gemini_stages"]["acct1@example.com"]["stage_idx"], 0)
+
+        # Condition C: eff rebound >= 0.15 (even while still <= 0.20, e.g. 0.04 -> 0.19) resets stage_idx back to 0
+        st_c = {"gemini_stages": {"acct1@example.com": {"stage_idx": 3, "floor": 0.00, "reset_ts": base_reset, "last_eff": 0.04, "updated_at": now - 100}}}
+        res_c = quota.reconcile_gemini_stages(st_c, {"acct1@example.com": _mk(0.19, base_reset)}, stairs, now=now)
+        self.assertEqual(res_c, [("acct1@example.com", "eff_rebound")])
+        self.assertEqual(st_c["gemini_stages"]["acct1@example.com"]["stage_idx"], 0)
+
+        # Negative: small fluctuation without meeting any condition stays at stage 2
+        st_no = {"gemini_stages": {"acct1@example.com": {"stage_idx": 2, "floor": 0.05, "reset_ts": base_reset, "last_eff": 0.08, "updated_at": now - 100}}}
+        res_no = quota.reconcile_gemini_stages(st_no, {"acct1@example.com": _mk(0.09, base_reset + 300)}, stairs, now=now)
+        self.assertEqual(res_no, [])
+        self.assertEqual(st_no["gemini_stages"]["acct1@example.com"]["stage_idx"], 2)
+
+    def test_30_gemini_stair_imminent_burn_through(self):
+        now = int(time.time())
+        args = self._args(stair_thresholds="0.20,0.10,0.05,0.00", burn_through_seconds=7200)
+        a_backup = _acct_payload("id-2", "acct2@example.com", w5h=0.90, weekly=0.90, gem_pct=90, now=now)
+
+        # 1) 5h is bottleneck and resets in 3600s (<= 7200s) -> floor temporarily drops to 0.0, stays on acct1 at 15%
+        a1_5h = _acct_payload("id-1", "acct1@example.com", w5h=0.15, weekly=0.80, gem_pct=15, now=now)
+        a1_5h["quota"]["quota_groups"][0]["buckets"][0]["reset_time"] = _dt.datetime.fromtimestamp(now + 4 * 86400, tz=_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        a1_5h["quota"]["quota_groups"][0]["buckets"][1]["reset_time"] = _dt.datetime.fromtimestamp(now + 3600, tz=_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self._write_custom_pool([a1_5h, a_backup], desktop_id="id-1")
+        switcher.sync_cli_only(a1_5h, no_reload=True, sync_cursor_flag=False, force=True)
+        st1 = engine.evaluate_pool_once(args, {}, now=now, dry_run=False)
+        self.assertEqual(st1["decision"], "pool_keep")
+        self.assertTrue(st1["active_stage"]["burn_through"])
+        self.assertEqual(st1["active_stage"]["floor"], 0.0)
+        self.assertEqual(st1["active_stage"]["bottleneck_window"], "5h")
+
+        # 2) weekly is bottleneck and resets in 5000s (<= 7200s) -> burn_through=True, stays at 8%
+        a1_wk = _acct_payload("id-1", "acct1@example.com", w5h=0.80, weekly=0.08, gem_pct=8, now=now)
+        a1_wk["quota"]["quota_groups"][0]["buckets"][0]["reset_time"] = _dt.datetime.fromtimestamp(now + 5000, tz=_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        a1_wk["quota"]["quota_groups"][0]["buckets"][1]["reset_time"] = _dt.datetime.fromtimestamp(now + 10800, tz=_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self._write_custom_pool([a1_wk, a_backup], desktop_id="id-1")
+        switcher.sync_cli_only(a1_wk, no_reload=True, sync_cursor_flag=False, force=True)
+        st2 = engine.evaluate_pool_once(args, {}, now=now, dry_run=False)
+        self.assertEqual(st2["decision"], "pool_keep")
+        self.assertTrue(st2["active_stage"]["burn_through"])
+        self.assertEqual(st2["active_stage"]["floor"], 0.0)
+        self.assertEqual(st2["active_stage"]["bottleneck_window"], "weekly")
+
+        # 3) 5h resets in 30m, BUT weekly is bottleneck (0.12 < 0.50) resetting in 4d -> NOT burn_through -> switches out!
+        a1_wk_bn = _acct_payload("id-1", "acct1@example.com", w5h=0.50, weekly=0.12, gem_pct=12, now=now)
+        a1_wk_bn["quota"]["quota_groups"][0]["buckets"][0]["reset_time"] = _dt.datetime.fromtimestamp(now + 4 * 86400, tz=_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        a1_wk_bn["quota"]["quota_groups"][0]["buckets"][1]["reset_time"] = _dt.datetime.fromtimestamp(now + 1800, tz=_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self._write_custom_pool([a1_wk_bn, a_backup], desktop_id="id-1")
+        switcher.sync_cli_only(a1_wk_bn, no_reload=True, sync_cursor_flag=False, force=True)
+        st3 = engine.evaluate_pool_once(args, {}, now=now, dry_run=False)
+        self.assertEqual(st3["decision"], "threshold_idle")
+        self.assertFalse(st3["active_stage"]["burn_through"])
+        self.assertEqual(st3["target_account"], "acct2@example.com")
+
+        # 4) Even with burn_through=True, hitting 0.0 still switches urgently
+        a1_zero = _acct_payload("id-1", "acct1@example.com", w5h=0.0, weekly=0.80, gem_pct=0, now=now)
+        a1_zero["quota"]["quota_groups"][0]["buckets"][1]["reset_time"] = _dt.datetime.fromtimestamp(now + 1800, tz=_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self._write_custom_pool([a1_zero, a_backup], desktop_id="id-1")
+        switcher.sync_cli_only(a1_zero, no_reload=True, sync_cursor_flag=False, force=True)
+        st4 = engine.evaluate_pool_once(args, {}, now=now, dry_run=False)
+        self.assertEqual(st4["decision"], "threshold_urgent")
+
+    def test_31_gemini_stair_graceful_idle_and_anti_ping_pong(self):
+        now = int(time.time())
+        args = self._args(stair_thresholds="0.20,0.10,0.05,0.00")
+
+        # 1) Even at eff=0.04 (below legacy urgent_threshold=0.05), stair floor 5% has urgent=False -> deferred_busy
+        ts_str = _dt.datetime.fromtimestamp(now).strftime("%m%d %H:%M:%S")
+        with open(self.desktop_log, "w", encoding="utf-8") as fh:
+            fh.write("I%s 1 http_helpers.go:709] streamGenerateContent?alt=sse\n" % ts_str)
+        os.utime(self.desktop_log, (now, now))
+
+        a1 = _acct_payload("id-1", "acct1@example.com", w5h=0.04, weekly=0.04, gem_pct=4, now=now)
+        a2 = _acct_payload("id-2", "acct2@example.com", w5h=0.50, weekly=0.50, gem_pct=50, now=now)
+        self._write_custom_pool([a1, a2], desktop_id="id-1")
+        switcher.sync_cli_only(a1, no_reload=True, sync_cursor_flag=False, force=True)
+        state_busy = {"gemini_stages": {"acct1@example.com": {"stage_idx": 2, "floor": 0.05, "reset_ts": now + 10000, "last_eff": 0.09, "updated_at": now - 500}}}
+        st_busy = engine.evaluate_pool_once(args, state_busy, now=now, dry_run=False)
+        self.assertEqual(st_busy["decision"], "deferred_busy")
+        self.assertFalse(os.path.exists(self.at_calls))
+        self.assertEqual(state_busy["gemini_stages"]["acct1@example.com"]["stage_idx"], 2)
+
+        # Clear busy log (make idle) for anti-ping-pong checks
+        os.utime(self.desktop_log, (now - 120, now - 120))
+
+        # 2) Same tier diff < 0.03 (0.18 vs 0.17) -> rejected (pool_exhausted, no ping-pong)
+        a1_18 = _acct_payload("id-1", "acct1@example.com", w5h=0.18, weekly=0.18, gem_pct=18, now=now)
+        a2_17 = _acct_payload("id-2", "acct2@example.com", w5h=0.17, weekly=0.17, gem_pct=17, now=now)
+        self._write_custom_pool([a1_18, a2_17], desktop_id="id-1")
+        switcher.sync_cli_only(a1_18, no_reload=True, sync_cursor_flag=False, force=True)
+        st_no = engine.evaluate_pool_once(args, {}, now=now, dry_run=False)
+        self.assertEqual(st_no["decision"], "pool_exhausted")
+
+        # 3) Same tier diff >= 0.03 (0.14 vs 0.18) -> accepted
+        a1_14 = _acct_payload("id-1", "acct1@example.com", w5h=0.14, weekly=0.14, gem_pct=14, now=now)
+        a2_18 = _acct_payload("id-2", "acct2@example.com", w5h=0.18, weekly=0.18, gem_pct=18, now=now)
+        self._write_custom_pool([a1_14, a2_18], desktop_id="id-1")
+        switcher.sync_cli_only(a1_14, no_reload=True, sync_cursor_flag=False, force=True)
+        st_yes_delta = engine.evaluate_pool_once(args, {}, now=now, dry_run=False)
+        self.assertEqual(st_yes_delta["decision"], "threshold_idle")
+        self.assertEqual(st_yes_delta["target_account"], "acct2@example.com")
+
+        # 4) Strictly higher tier (0.21 in T20% vs 0.19 in T10%, diff=0.02 < 0.03) -> accepted
+        a1_19 = _acct_payload("id-1", "acct1@example.com", w5h=0.19, weekly=0.19, gem_pct=19, now=now)
+        a2_21 = _acct_payload("id-2", "acct2@example.com", w5h=0.21, weekly=0.21, gem_pct=21, now=now)
+        self._write_custom_pool([a1_19, a2_21], desktop_id="id-1")
+        switcher.sync_cli_only(a1_19, no_reload=True, sync_cursor_flag=False, force=True)
+        st_yes_tier = engine.evaluate_pool_once(args, {}, now=now, dry_run=False)
+        self.assertEqual(st_yes_tier["decision"], "threshold_idle")
+        self.assertEqual(st_yes_tier["target_account"], "acct2@example.com")
+
+    def test_32_manual_switches_never_modify_gemini_stages(self):
+        now = int(time.time())
+        a1 = _acct_payload("id-1", "acct1@example.com", w5h=0.80, weekly=0.80, gem_pct=80, claude_pct=80, now=now)
+        a2 = _acct_payload("id-2", "acct2@example.com", w5h=0.90, weekly=0.90, gem_pct=90, claude_pct=90, now=now)
+        a3 = _acct_payload("id-3", "acct3@example.com", w5h=0.70, weekly=0.70, gem_pct=70, claude_pct=70, now=now)
+        self._write_custom_pool([a1, a2, a3], desktop_id="id-1")
+        switcher.sync_cli_only(a1, no_reload=True, sync_cursor_flag=False, force=True)
+
+        sentinel_stages = {
+            "acct1@example.com": {"stage_idx": 1, "floor": 0.10, "reset_ts": now + 10000, "last_eff": 0.18, "updated_at": now - 200},
+            "acct2@example.com": {"stage_idx": 2, "floor": 0.05, "reset_ts": now + 10000, "last_eff": 0.08, "updated_at": now - 100},
+        }
+        config.save_state({"gemini_stages": json.loads(json.dumps(sentinel_stages))})
+
+        # 1) --switch-to
+        with redirect_stdout(io.StringIO()):
+            rc1 = engine.main(["--switch-to", "acct2@example.com", "--no-notify", "--json"])
+        self.assertEqual(rc1, 0)
+        self.assertEqual(config.load_state().get("gemini_stages"), sentinel_stages)
+
+        # 2) --rotate --group gemini --rotate-reason manual (ruoyu-agy-cli swap path)
+        with redirect_stdout(io.StringIO()):
+            rc2 = engine.main(["--rotate", "--group", "gemini", "--threshold", "0.20", "--rotate-reason", "manual", "--no-notify", "--json"])
+        self.assertEqual(rc2, 0)
+        self.assertEqual(config.load_state().get("gemini_stages"), sentinel_stages)
+
+        # 3) --rotate --group claude --rotate-reason manual
+        with redirect_stdout(io.StringIO()):
+            rc3 = engine.main(["--rotate", "--group", "claude", "--threshold", "0.20", "--rotate-reason", "manual", "--no-notify", "--json"])
+        self.assertEqual(rc3, 0)
+        self.assertEqual(config.load_state().get("gemini_stages"), sentinel_stages)
+
+        # 4) Desktop manual switch triggering sync_cli_to_desktop
+        cur_state = config.load_state()
+        config.atomic_write_json(
+            os.path.join(self.tools, "accounts.json"),
+            {"current_account_id": "id-1", "current_classic_account_id": "id-1", "current_agy_account_id": "id-1"},
+        )
+        switcher.sync_cli_only(a3, no_reload=True, sync_cursor_flag=False, force=True)
+        # Keep acct1 at 0.18 (stage_idx=1) and acct2 at 0.08 (stage_idx=2) so neither triggers recovery reset
+        a1_18 = _acct_payload("id-1", "acct1@example.com", w5h=0.18, weekly=0.18, gem_pct=18, now=now)
+        a2_08 = _acct_payload("id-2", "acct2@example.com", w5h=0.08, weekly=0.08, gem_pct=8, now=now)
+        for p_id, payload in (("id-1", a1_18), ("id-2", a2_08)):
+            payload["quota"]["quota_groups"][0]["buckets"][0]["reset_time"] = _dt.datetime.fromtimestamp(now + 10000, tz=_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            payload["quota"]["quota_groups"][0]["buckets"][1]["reset_time"] = _dt.datetime.fromtimestamp(now + 10000, tz=_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            config.atomic_write_json(os.path.join(self.tools, "accounts", "%s.json" % p_id), payload)
+        st_sync = engine.evaluate_pool_once(
+            self._args(stair_thresholds="0.20,0.10,0.05,0.00"),
+            cur_state,
+            now=now + 400,
+            dry_run=False,
+        )
+        self.assertEqual(st_sync["decision"], "sync_cli_to_desktop")
+        self.assertEqual(cur_state.get("gemini_stages"), sentinel_stages)
+
+    def test_33_claude_completely_excluded_from_stair_and_auto_switch(self):
+        now = int(time.time())
+        claude_reset_iso = _dt.datetime.fromtimestamp(now + 3 * 86400, tz=_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        a1 = _acct_payload("id-1", "acct1@example.com", w5h=0.80, weekly=0.80, gem_pct=80, claude_pct=0, now=now)
+        a1["quota"]["quota_groups"][1]["buckets"][0]["reset_time"] = claude_reset_iso
+        a2 = _acct_payload("id-2", "acct2@example.com", w5h=0.90, weekly=0.90, gem_pct=90, claude_pct=90, now=now)
+        self._write_custom_pool([a1, a2], desktop_id="id-1")
+        switcher.sync_cli_only(a1, no_reload=True, sync_cursor_flag=False, force=True)
+
+        # 1) --group claude disables stair mode completely
+        st_claude = engine.evaluate_pool_once(
+            self._args(group="claude", stair_thresholds="0.20,0.10,0.05,0.00"),
+            {},
+            now=now,
+            dry_run=True,
+        )
+        self.assertFalse(st_claude["stair_enabled"])
+        self.assertIsNone(st_claude["pool_tier"])
+
+        # 2) Claude 429 under Gemini stair mode isolates claude only, never switches, never creates gemini_stages
+        state = {}
+        hits = [{"source": "desktop", "path": self.desktop_log, "line_summary": "claude-opus RESOURCE_EXHAUSTED (code 429)", "reset_secs": 3 * 86400, "detected_at": now}]
+        st_429 = engine.evaluate_pool_once(
+            self._args(group="gemini", stair_thresholds="0.20,0.10,0.05,0.00"),
+            state,
+            now=now,
+            dry_run=False,
+            pre_hits=hits,
+        )
+        self.assertEqual(st_429["decision"], "cross_group_429_isolated")
+        self.assertEqual(st_429["action"], "none")
+        self.assertNotIn("gemini_stages", state)
+
+    def test_34_check_dashboard_stair_fields_and_cli_compat(self):
+        now = int(time.time())
+        a1 = _acct_payload("id-1", "acct1@example.com", w5h=0.14, weekly=0.80, gem_pct=14, now=now)
+        a1["quota"]["quota_groups"][0]["buckets"][1]["reset_time"] = _dt.datetime.fromtimestamp(now + 3600, tz=_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        a2 = _acct_payload("id-2", "acct2@example.com", w5h=0.50, weekly=0.50, gem_pct=50, now=now)
+        self._write_custom_pool([a1, a2], desktop_id="id-1")
+        switcher.sync_cli_only(a1, no_reload=True, sync_cursor_flag=False, force=True)
+        config.save_state({"gemini_stages": {"acct1@example.com": {"stage_idx": 1, "floor": 0.10, "reset_ts": now + 3600, "last_eff": 0.18, "updated_at": now}}})
+
+        # CLI defaults stair_thresholds to 0.20,0.10,0.05,0.00
+        ap = engine.build_parser()
+        self.assertEqual(ap.parse_args(["--check"]).stair_thresholds, "0.20,0.10,0.05,0.00")
+        self.assertIsNone(quota.parse_stair_thresholds(ap.parse_args(["--check", "--stair-thresholds", "off"]).stair_thresholds, group="gemini"))
+
+        buf_json = io.StringIO()
+        with redirect_stdout(buf_json):
+            rc_j = engine.main(["--check", "--json"])
+        self.assertEqual(rc_j, 0)
+        payload = json.loads(buf_json.getvalue().strip())
+        self.assertTrue(payload["stair_enabled"])
+        self.assertEqual(payload["pool_tier"], "T20%")
+        self.assertEqual(payload["active_stage"]["stage_label"], "T10%")
+        self.assertEqual(payload["active_stage"]["floor"], 0.0)
+        self.assertTrue(payload["active_stage"]["burn_through"])
+        by_em = {r["email"]: r for r in payload["pool"]}
+        self.assertEqual(by_em["acct2@example.com"]["tier_label"], "T20%")
+        self.assertEqual(by_em["acct1@example.com"]["tier_label"], "T10%")
+        self.assertTrue(by_em["acct1@example.com"]["bottleneck_reset_left_human"])
+
+        buf_txt = io.StringIO()
+        with redirect_stdout(buf_txt):
+            engine.main(["--check"])
+        txt = buf_txt.getvalue()
+        self.assertIn("pool_tier=T20%", txt)
+        self.assertIn("stage=T10%", txt)
+        self.assertIn("burn_through=是", txt)
+        self.assertIn("直烧", txt)
+        self.assertIn("5h剩", txt)
+
+    def test_35_stair_review_fixes_regression(self):
+        now = int(time.time())
+        stairs = (0.20, 0.10, 0.05, 0.00)
+        args = self._args(stair_thresholds="0.20,0.10,0.05,0.00")
+
+        claude_reset_iso = _dt.datetime.fromtimestamp(now + 3 * 86400, tz=_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        gem_reset_iso = _dt.datetime.fromtimestamp(now + 4 * 86400, tz=_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        def _mk(aid, email, gem_eff, claude_pct=100, obs_ts=None):
+            a = _acct_payload(aid, email, w5h=gem_eff, weekly=gem_eff, gem_pct=int(round(gem_eff * 100)), claude_pct=claude_pct, now=(obs_ts or now))
+            a["quota"]["quota_groups"][0]["buckets"][0]["reset_time"] = gem_reset_iso
+            a["quota"]["quota_groups"][0]["buckets"][1]["reset_time"] = gem_reset_iso
+            a["quota"]["quota_groups"][1]["buckets"][0]["reset_time"] = claude_reset_iso
+            return a
+
+        # 1a) Low-tier T10% active account (eff=0.16) + keywordless Claude 429 -> cross_group_429_isolated, no Gemini lock, no switch
+        a1 = _mk("id-1", "acct1@example.com", 0.16, claude_pct=0)
+        a2 = _mk("id-2", "acct2@example.com", 0.50, claude_pct=80)
+        self._write_custom_pool([a1, a2], desktop_id="id-1")
+        switcher.sync_cli_only(a1, no_reload=True, sync_cursor_flag=False, force=True)
+        st_429_state = {"gemini_stages": {"acct1@example.com": {"stage_idx": 1, "floor": 0.10, "reset_ts": now + 4 * 86400, "last_eff": 0.19, "updated_at": now - 400}}}
+        hits_kwless = [{"source": "desktop", "path": self.desktop_log, "line_summary": "RESOURCE_EXHAUSTED (code 429): Resets in 3d", "reset_secs": 3 * 86400, "detected_at": now}]
+        st_429 = engine.evaluate_pool_once(args, st_429_state, now=now, dry_run=False, pre_hits=hits_kwless)
+        self.assertEqual(st_429["decision"], "cross_group_429_isolated")
+        self.assertEqual(st_429["action"], "none")
+        self.assertEqual(quota.quarantine_left(st_429_state, "acct1@example.com", now=now, group="gemini"), 0)
+        self.assertGreater(quota.quarantine_left(st_429_state, "acct1@example.com", now=now, group="claude"), 2 * 86400)
+
+        # 1b) Path containing .gemini/ + claude-opus 429 (no reset_secs) -> still claude
+        inferred_g, reason_g = quota.infer_429_group(
+            a1,
+            "gemini",
+            None,
+            now,
+            threshold=0.10,
+            line_summary="log=/Users/test/.gemini/antigravity/log/cli.log error: claude-opus RESOURCE_EXHAUSTED (code 429)",
+        )
+        self.assertEqual(inferred_g, "claude")
+        self.assertEqual(reason_g, "line_keyword_claude")
+
+        # 2) reconcile_cooldowns(..., stairs=stairs) heals legacy threshold_* & stale long locks on T10%/T0%, keeps 0.0 & 300s debounce
+        a_t10 = _mk("id-1", "t10@example.com", 0.16, obs_ts=now)
+        a_t0 = _mk("id-2", "t0@example.com", 0.01, obs_ts=now)
+        a_zero = _mk("id-3", "zero@example.com", 0.0, obs_ts=now)
+        a_deb = _mk("id-4", "deb@example.com", 0.14, obs_ts=now)
+        a_stale_429 = _mk("id-5", "stale429@example.com", 0.14, obs_ts=now)
+        by_em = {x["email"]: x for x in (a_t10, a_t0, a_zero, a_deb, a_stale_429)}
+        cd_state = {
+            "account_cooldowns": {
+                "t10@example.com": {"groups": {"gemini": {"until": now + 3 * 86400, "reason": "threshold_max_wait", "set_at": now - 3600}}},
+                "t0@example.com": {"groups": {"gemini": {"until": now + 3 * 86400, "reason": "threshold_idle", "set_at": now - 3600}}},
+                "zero@example.com": {"groups": {"gemini": {"until": now + 3 * 86400, "reason": "threshold_urgent", "set_at": now - 3600}}},
+                "deb@example.com": {"groups": {"gemini": {"until": now + 200, "reason": "threshold_idle", "set_at": now - 100}}},
+                "stale429@example.com": {"groups": {"gemini": {"until": now + 3 * 86400, "reason": "quota_error_429", "set_at": now - 3600}}},
+            }
+        }
+        healed = dict(quota.reconcile_cooldowns(cd_state, by_em, "gemini", 0.20, now=now, stairs=stairs))
+        self.assertEqual(healed.get("t10@example.com"), "healed_gemini")
+        self.assertEqual(healed.get("t0@example.com"), "healed_gemini")
+        self.assertEqual(healed.get("stale429@example.com"), "healed_gemini")
+        self.assertNotIn("zero@example.com", healed)
+        self.assertNotIn("deb@example.com", healed)
+        self.assertEqual(quota.quarantine_left(cd_state, "t10@example.com", now=now, group="gemini"), 0)
+        self.assertEqual(quota.quarantine_left(cd_state, "t0@example.com", now=now, group="gemini"), 0)
+        self.assertEqual(quota.quarantine_left(cd_state, "stale429@example.com", now=now, group="gemini"), 0)
+        self.assertGreater(quota.quarantine_left(cd_state, "zero@example.com", now=now, group="gemini"), 2 * 86400)
+        self.assertEqual(quota.quarantine_left(cd_state, "deb@example.com", now=now, group="gemini"), 200)
+
+        # 3) Entering acct2 (eff=0.12, stage_idx=0) aligns acct2 to stage_idx=1 (floor=0.10) -> no 60s bounce to acct3 (0.16)
+        a_out = _mk("id-1", "acct1@example.com", 0.0, obs_ts=now)
+        a_in = _acct_payload("id-2", "acct2@example.com", w5h=0.12, weekly=0.50, gem_pct=12, claude_pct=100, now=now)
+        a_in["quota"]["quota_groups"][0]["buckets"][0]["reset_time"] = gem_reset_iso
+        a_in["quota"]["quota_groups"][0]["buckets"][1]["reset_time"] = _dt.datetime.fromtimestamp(now + 10800, tz=_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        a_other = _mk("id-3", "acct3@example.com", 0.16, obs_ts=now)
+        self._write_custom_pool([a_out, a_in, a_other], desktop_id="id-1")
+        switcher.sync_cli_only(a_out, no_reload=True, sync_cursor_flag=False, force=True)
+        enter_state = {}
+        st_enter = engine.evaluate_pool_once(args, enter_state, now=now, dry_run=False)
+        self.assertEqual(st_enter["decision"], "threshold_urgent")
+        self.assertEqual(st_enter["target_account"], "acct2@example.com")
+        self.assertEqual(enter_state["gemini_stages"]["acct2@example.com"]["stage_idx"], 1)
+        self.assertEqual(enter_state["gemini_stages"]["acct2@example.com"]["floor"], 0.10)
+
+        # 70s later (> MIN_SWITCH_INTERVAL_THRESHOLD), acct2 stays pool_keep instead of bouncing to acct3 (0.16)
+        st_stay = engine.evaluate_pool_once(args, enter_state, now=now + 70, dry_run=False)
+        self.assertEqual(st_stay["decision"], "pool_keep")
+        self.assertEqual(st_stay["target_account"], "acct2@example.com")
+
+        # 4) is_burn_through=False for eff=0.0; malformed stage_idx does not raise; describe_table sets below_threshold=False for aligned T10%
+        a_zero_bt = _mk("id-z", "z@example.com", 0.0, obs_ts=now)
+        a_zero_bt["quota"]["quota_groups"][0]["buckets"][1]["reset_time"] = _dt.datetime.fromtimestamp(now + 1800, tz=_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        s_zero = quota.quota_score(a_zero_bt, now=now, group="gemini", threshold=0.20)
+        self.assertFalse(quota.is_burn_through(s_zero))
+
+        bad_state = {"gemini_stages": {"acct2@example.com": {"stage_idx": "bad", "floor": 0.10, "reset_ts": now + 1000, "last_eff": 0.12}}}
+        s_ok = quota.quota_score(a_in, now=now, group="gemini", threshold=0.20)
+        info_bad = quota.get_account_stage_info(bad_state, "acct2@example.com", s_ok, stairs)
+        self.assertEqual(info_bad["stage_idx"], 0)
+        self.assertEqual(quota.reconcile_gemini_stages(bad_state, {"acct2@example.com": a_in}, stairs, now=now), [])
+
+        rows = quota.describe_table(
+            [(a_in, s_ok)],
+            "acct2@example.com",
+            "acct2@example.com",
+            cooldowns={},
+            now=now,
+            threshold=0.20,
+            group="gemini",
+            stairs=stairs,
+            gemini_stages={"acct2@example.com": {"stage_idx": 1}},
+        )
+        self.assertFalse(rows[0]["below_threshold"])
+        self.assertEqual(rows[0]["lock_left_s"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
