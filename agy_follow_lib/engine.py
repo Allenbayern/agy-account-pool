@@ -29,14 +29,18 @@ from .config import (
 )
 from .monitor import is_desktop_busy, scan_logs_for_quota_errors
 from .quota import (
+    account_cooldown_until_set,
     describe_table,
     format_duration_short,
+    infer_429_group,
     list_accounts,
+    normalize_group,
     pick_healthy,
     pick_rotate_candidate,
     prune_cooldowns,
     quarantine_left,
     quota_score,
+    reconcile_cooldowns,
     set_account_cooldown,
     tools_active_account,
     usable,
@@ -55,14 +59,35 @@ def _empty_score():
         "known": False,
         "min_frac": None,
         "weekly_5h": None,
+        "w5h_frac": None,
+        "w5h_reset_ts": None,
+        "weekly_frac": None,
+        "weekly_reset_ts": None,
         "models_min_frac": None,
         "effective_frac": None,
         "zero_models": [],
         "reset_ts": None,
         "reset_left_s": 0,
+        "bottleneck_window": None,
+        "bottleneck_reset_ts": None,
+        "bottleneck_reset_left_s": 0,
         "stale": True,
         "group_name": None,
+        "has_weekly_bucket": False,
+        "newest_observed_ts": 0,
     }
+
+
+def _log_pool_exhausted(state, group, active_email, note, now, dry_run):
+    if dry_run:
+        return
+    last_ex = state.get("last_exhausted_log_ts") or 0
+    if (now - last_ex) >= 300:
+        log(
+            "POOL_EXHAUSTED group=%s active=%s note=%s"
+            % (group or "gemini", active_email or "?", note or "")
+        )
+        state["last_exhausted_log_ts"] = int(now)
 
 
 def _quarantine_secs_from_score(score, now, hit_reset_secs=None):
@@ -80,6 +105,26 @@ def _quarantine_secs_from_score(score, now, hit_reset_secs=None):
     return DEFAULT_QUARANTINE_SECONDS
 
 
+def _safe_sync_cli_only(acct, from_email, no_reload=False, sync_cursor_flag=True, force=False):
+    want_email = acct.get("email")
+    try:
+        res = sync_cli_only(
+            acct,
+            no_reload=no_reload,
+            sync_cursor_flag=sync_cursor_flag,
+            force=force,
+        )
+    except RuntimeError as exc:
+        err = redact_text(exc)
+        log("ERROR CLI 凭据预检失败 (%s -> %s): %s" % (from_email, want_email, err))
+        return False, {"error": err}
+    if not res.get("verified", True):
+        err = "CLI 凭据写入后回读校验失败"
+        log("ERROR %s (%s -> %s)" % (err, from_email, want_email))
+        return False, {"error": err}
+    return True, res
+
+
 def run_jit(args):
     with acquire_lock(nonblocking=True) as acquired:
         if not acquired:
@@ -89,8 +134,12 @@ def run_jit(args):
         if cli_only:
             now = time.time()
             state = load_state()
-            cds = prune_cooldowns(state, now=now)
             by_email = {(a.get("email") or "").lower(): a for a in list_accounts()}
+            healed = reconcile_cooldowns(state, by_email, args.group, args.threshold, now=now)
+            cds = state.get("account_cooldowns") or {}
+            if healed:
+                log("COOLDOWN_RECONCILE %s" % ", ".join("%s:%s" % (em, act) for em, act in healed))
+                save_state(state)
             cur_acct = by_email.get((cli_email or "").lower())
             cur_score = quota_score(cur_acct, now=now, group=args.group, threshold=args.threshold) if cur_acct else _empty_score()
             cur_eff = cur_score.get("effective_frac")
@@ -100,7 +149,7 @@ def run_jit(args):
                 and is_account_allowed(cli_email)
                 and cur_acct is not None
                 and usable(cur_acct)
-                and quarantine_left(cds, cli_email, now) <= 0
+                and quarantine_left(cds, cli_email, now, group=args.group) <= 0
                 and not cur_below
             )
             if not healthy:
@@ -113,16 +162,18 @@ def run_jit(args):
                     allow_fallback=False,
                 )
                 if picked is not None:
-                    res = sync_cli_only(
+                    ok, res = _safe_sync_cli_only(
                         picked,
+                        cli_email,
                         no_reload=args.no_reload,
                         sync_cursor_flag=True,
                         force=False,
                     )
-                    log(
-                        "JIT_CLI_SYNC %s -> %s (hub_reload=%s)"
-                        % (cli_email, picked.get("email"), "yes" if res.get("hub_reload") else "no")
-                    )
+                    if ok:
+                        log(
+                            "JIT_CLI_SYNC %s -> %s (hub_reload=%s)"
+                            % (cli_email, picked.get("email"), "yes" if res.get("hub_reload") else "no")
+                        )
             return 0
 
         desktop_acct, _, _ = tools_active_account("classic")
@@ -130,16 +181,18 @@ def run_jit(args):
             return 0
         want_email = desktop_acct.get("email") or ""
         if (cli_email or "").strip().lower() != want_email.strip().lower():
-            res = sync_cli_only(
+            ok, res = _safe_sync_cli_only(
                 desktop_acct,
+                cli_email,
                 no_reload=args.no_reload,
                 sync_cursor_flag=True,
                 force=False,
             )
-            log(
-                "JIT_SYNC %s -> %s (hub_reload=%s)"
-                % (cli_email, want_email, "yes" if res.get("hub_reload") else "no")
-            )
+            if ok:
+                log(
+                    "JIT_SYNC %s -> %s (hub_reload=%s)"
+                    % (cli_email, want_email, "yes" if res.get("hub_reload") else "no")
+                )
         return 0
 
 
@@ -147,10 +200,22 @@ def evaluate_pool_once(args, state, now=None, dry_run=False, init_log_eof=True, 
     now = now if now is not None else time.time()
     cli_only = bool(getattr(args, "cli_only", False))
     extra_logs = getattr(args, "extra_log", None) or []
+    score_threshold = args.threshold
+
     cli_email, cli_src = cli_identity()
-    cds = prune_cooldowns(state, now=now)
+    work_state = copy.deepcopy(state) if dry_run else state
     pool = list_accounts()
     by_email = {(a.get("email") or "").lower(): a for a in pool}
+    healed = reconcile_cooldowns(
+        work_state,
+        by_email,
+        args.group,
+        score_threshold,
+        now=now,
+    )
+    cds = work_state.get("account_cooldowns") or {}
+    if healed and not dry_run:
+        log("COOLDOWN_RECONCILE %s" % ", ".join("%s:%s" % (em, act) for em, act in healed))
 
     if cli_only:
         desktop_acct, desktop_reason, desktop_meta = None, "", {"reason_code": "cli_only"}
@@ -190,12 +255,11 @@ def evaluate_pool_once(args, state, now=None, dry_run=False, init_log_eof=True, 
         active_reason_code = desktop_meta.get("reason_code")
         score_acct = desktop_acct or by_email.get((desktop_email or "").lower())
 
-    scan_state = copy.deepcopy(state) if dry_run else state
     error_hits = (
         pre_hits
         if pre_hits is not None
         else scan_logs_for_quota_errors(
-            scan_state,
+            work_state,
             now=now,
             init_to_eof=init_log_eof,
             cli_only=cli_only,
@@ -203,7 +267,7 @@ def evaluate_pool_once(args, state, now=None, dry_run=False, init_log_eof=True, 
         )
     )
 
-    active_score = quota_score(score_acct, now=now, group=args.group, threshold=args.threshold) if score_acct else _empty_score()
+    active_score = quota_score(score_acct, now=now, group=args.group, threshold=score_threshold) if score_acct else _empty_score()
     _p, _ps, full_table = pick_healthy(
         args.threshold,
         exclude_email=None,
@@ -218,8 +282,8 @@ def evaluate_pool_once(args, state, now=None, dry_run=False, init_log_eof=True, 
     action = "none"
     sync_cursor_flag = bool(args.sync_cursor or args.mode == "pool")
 
-    last_ts = state.get("last_switch_ts") or 0
-    last_sw = state.get("last_switch") or {}
+    last_ts = work_state.get("last_switch_ts") or 0
+    last_sw = work_state.get("last_switch") or {}
 
     if error_hits:
         if cli_only:
@@ -230,64 +294,168 @@ def evaluate_pool_once(args, state, now=None, dry_run=False, init_log_eof=True, 
             hit = desktop_hits[-1] if desktop_hits else error_hits[-1]
             affected = desktop_email if hit.get("source") == "desktop" else (cli_email or desktop_email)
         aff_acct = by_email.get((affected or "").lower())
-        aff_score = quota_score(aff_acct, now=now, group=args.group, threshold=args.threshold) if aff_acct else _empty_score()
-        q_secs = _quarantine_secs_from_score(aff_score, now, hit_reset_secs=hit.get("reset_secs"))
-        if not dry_run and affected:
-            set_account_cooldown(state, affected, now + q_secs, "quota_error_429", now=now)
+        aff_score = quota_score(aff_acct, now=now, group=args.group, threshold=score_threshold) if aff_acct else _empty_score()
 
         from_last = (last_sw.get("from") or "").lower()
+        to_last = (last_sw.get("to") or "").lower()
         aff_low = (affected or "").lower()
-        buffered_old = bool(aff_low and aff_low == from_last and (now - last_ts) < MIN_SWITCH_INTERVAL_ERROR)
-        if buffered_old:
+        since_last = now - last_ts
+
+        same_as_from = bool(aff_low and aff_low == from_last and since_last < MIN_SWITCH_INTERVAL_ERROR)
+        delayed_from_prev_reset = False
+        if aff_low and aff_low == to_last and since_last < max(MIN_SWITCH_INTERVAL_ERROR, 60) and hit.get("reset_secs"):
+            hit_until = now + int(hit["reset_secs"])
+            prev_untils = account_cooldown_until_set(work_state, from_last, now=now)
+            if any(abs(u - hit_until) <= 120 for u in prev_untils):
+                delayed_from_prev_reset = True
+
+        desktop_reload_grace = bool(
+            aff_low
+            and aff_low == to_last
+            and since_last < 10
+            and hit.get("source") == "desktop"
+            and aff_score["known"]
+            and aff_score.get("effective_frac") is not None
+            and aff_score["effective_frac"] > score_threshold
+        )
+
+        if same_as_from or delayed_from_prev_reset or desktop_reload_grace:
             decision = "error_cooldown"
-            note = "刚切换过的旧账号缓冲日志，忽略重复切换"
-            if not dry_run:
-                save_state(state)
-        else:
-            picked, _, _ = pick_healthy(
-                args.threshold,
-                exclude_email=affected,
-                now=now,
-                group=args.group,
-                cooldowns=cds,
-                allow_fallback=False,
-            )
-            if picked is not None:
-                target_acct = picked
-                decision = "quota_error_429_switch"
-                note = hit.get("line_summary") or "检测到 429 额度错误"
-                if not dry_run:
-                    ok, _res = switch_desktop_and_cli(
-                        picked,
-                        state,
-                        "quota_error_429",
-                        active_email,
-                        now=now,
-                        cli_only=cli_only,
-                        no_reload=args.no_reload,
-                        sync_cursor_flag=sync_cursor_flag,
-                        notify=not args.no_notify,
-                        force=args.force,
-                        extra_logs=extra_logs,
-                    )
-                    action = "switched" if ok else "error"
-                    if not ok:
-                        decision = "switch_failed"
+            if delayed_from_prev_reset or desktop_reload_grace:
+                note = "切号后旧账号延迟 429 日志，忽略重复隔离新账号"
             else:
-                decision = "pool_exhausted"
-                note = "检测到 429 额度错误，但池中无其他未隔离健康账号"
-                if not dry_run:
-                    state.pop("pending_switch", None)
-                    save_state(state)
+                note = "刚切换过的旧账号缓冲日志，忽略重复切换"
+            if not dry_run:
+                save_state(work_state)
+        else:
+            norm_target = normalize_group(args.group)
+            inferred_group, _match_reason = infer_429_group(
+                aff_acct,
+                args.group,
+                hit.get("reset_secs"),
+                now,
+                threshold=float(score_threshold),
+                line_summary=hit.get("line_summary") or "",
+            )
+            inferred_score = (
+                aff_score
+                if inferred_group == norm_target
+                else (quota_score(aff_acct, now=now, group=inferred_group, threshold=score_threshold) if aff_acct else _empty_score())
+            )
+            q_secs = _quarantine_secs_from_score(inferred_score, now, hit_reset_secs=hit.get("reset_secs"))
+            if not dry_run and affected:
+                set_account_cooldown(
+                    work_state,
+                    affected,
+                    now + q_secs,
+                    "quota_error_429",
+                    now=now,
+                    group=inferred_group,
+                )
+
+            if inferred_group != norm_target:
+                if inferred_group == "claude":
+                    decision = "cross_group_429_isolated"
+                    note = "检测到 claude 组 429（已仅隔离 claude 组，策略禁止因 Claude 额度自动切号，请改用备用复核模型）"
+                    if not dry_run:
+                        log(
+                            "CROSS_GROUP_429_ISOLATED active=%s inferred_group=%s target_group=%s policy=no_claude_auto_switch"
+                            % (affected or "?", inferred_group, norm_target)
+                        )
+                        save_state(work_state)
+                else:
+                    picked, _ps2, _tbl2, warn = pick_rotate_candidate(
+                        args.threshold,
+                        exclude_email=affected,
+                        now=now,
+                        group=inferred_group,
+                        cooldowns=cds,
+                        gemini_guard=True,
+                    )
+                    if picked is not None and warn is None:
+                        target_acct = picked
+                        decision = "quota_error_429_switch"
+                        note = hit.get("line_summary") or ("检测到 %s 组 429，切换至双组健康账号" % inferred_group)
+                        if not dry_run:
+                            ok, _res = switch_desktop_and_cli(
+                                picked,
+                                work_state,
+                                "quota_error_429",
+                                active_email,
+                                now=now,
+                                cli_only=cli_only,
+                                no_reload=args.no_reload,
+                                sync_cursor_flag=sync_cursor_flag,
+                                notify=not args.no_notify,
+                                force=args.force,
+                                extra_logs=extra_logs,
+                            )
+                            action = "switched" if ok else "error"
+                            if not ok:
+                                decision = "switch_failed"
+                                save_state(work_state)
+                    else:
+                        decision = "cross_group_429_isolated"
+                        note = "检测到 %s 组 429（已仅隔离 %s 组），%s 组仍健康暂不切号" % (
+                            inferred_group,
+                            inferred_group,
+                            norm_target,
+                        )
+                        if not dry_run:
+                            log(
+                                "CROSS_GROUP_429_ISOLATED active=%s inferred_group=%s target_group=%s"
+                                % (affected or "?", inferred_group, norm_target)
+                            )
+                            save_state(work_state)
+            else:
+                picked, _, _ = pick_healthy(
+                    args.threshold,
+                    exclude_email=affected,
+                    now=now,
+                    group=args.group,
+                    cooldowns=cds,
+                    allow_fallback=False,
+                )
+                if picked is not None:
+                    target_acct = picked
+                    decision = "quota_error_429_switch"
+                    note = hit.get("line_summary") or "检测到 429 额度错误"
+                    if not dry_run:
+                        ok, _res = switch_desktop_and_cli(
+                            picked,
+                            work_state,
+                            "quota_error_429",
+                            active_email,
+                            now=now,
+                            cli_only=cli_only,
+                            no_reload=args.no_reload,
+                            sync_cursor_flag=sync_cursor_flag,
+                            notify=not args.no_notify,
+                            force=args.force,
+                            extra_logs=extra_logs,
+                        )
+                        action = "switched" if ok else "error"
+                        if not ok:
+                            decision = "switch_failed"
+                            save_state(work_state)
+                else:
+                    decision = "pool_exhausted"
+                    note = "检测到 429 额度错误，但池中无其他未隔离健康账号"
+                    _log_pool_exhausted(work_state, args.group, active_email, note, now, dry_run)
+                    if not dry_run:
+                        work_state.pop("pending_switch", None)
+                        save_state(work_state)
     elif schema_drift:
         decision = "schema_drift_hold"
         note = desktop_reason or "accounts.json 结构异常，暂不切换"
+        if healed and not dry_run:
+            save_state(work_state)
     else:
-        a_quarantined = quarantine_left(cds, active_email, now) > 0
+        a_quarantined = quarantine_left(cds, active_email, now, group=args.group) > 0
         a_unusable = (active_acct is None) or (not usable(active_acct))
         a_eff = active_score.get("effective_frac")
         a_models_min = active_score.get("models_min_frac")
-        a_below = bool(active_score["known"] and a_eff is not None and a_eff <= args.threshold)
+        a_below = bool(active_score["known"] and a_eff is not None and a_eff <= float(args.threshold))
 
         if a_unusable or a_quarantined or a_below:
             urgent = (
@@ -323,21 +491,22 @@ def evaluate_pool_once(args, state, now=None, dry_run=False, init_log_eof=True, 
             if picked is None:
                 decision = "pool_exhausted"
                 note = active_reason or "当前账号额度低于阈值，但池中无更健康账号"
+                _log_pool_exhausted(work_state, args.group, active_email, note, now, dry_run)
                 if not dry_run:
-                    state.pop("pending_switch", None)
-                    save_state(state)
+                    work_state.pop("pending_switch", None)
+                    save_state(work_state)
             elif (not a_unusable) and (now - last_ts) < MIN_SWITCH_INTERVAL_THRESHOLD:
                 decision = "threshold_cooldown"
                 note = "触发阈值但处于 %ds 防抖冷却期" % MIN_SWITCH_INTERVAL_THRESHOLD
                 if not dry_run:
-                    save_state(state)
+                    save_state(work_state)
             else:
                 deferred = False
                 trigger = "threshold_urgent" if urgent else ("threshold_cli" if cli_only else "threshold_idle")
                 if (not urgent) and (not cli_only):
                     busy, busy_reason = is_desktop_busy(idle_seconds=args.idle_seconds, now=now)
                     if busy:
-                        pend = state.get("pending_switch") or {}
+                        pend = work_state.get("pending_switch") or {}
                         first_ts = int(pend.get("first_seen_ts") or now)
                         if (now - first_ts) < args.idle_max_wait:
                             deferred = True
@@ -348,12 +517,12 @@ def evaluate_pool_once(args, state, now=None, dry_run=False, init_log_eof=True, 
                                 int(args.idle_max_wait),
                             )
                             if not dry_run:
-                                state["pending_switch"] = {
+                                work_state["pending_switch"] = {
                                     "first_seen_ts": first_ts,
                                     "target": picked.get("email"),
                                     "reason": busy_reason,
                                 }
-                                save_state(state)
+                                save_state(work_state)
                         else:
                             trigger = "threshold_max_wait"
 
@@ -361,12 +530,21 @@ def evaluate_pool_once(args, state, now=None, dry_run=False, init_log_eof=True, 
                     target_acct = picked
                     decision = trigger
                     if not dry_run:
+                        prev_cds = copy.deepcopy(work_state.get("account_cooldowns"))
+                        q_s = 0
                         if active_email:
                             q_s = _quarantine_secs_from_score(active_score, now)
-                            set_account_cooldown(state, active_email, now + q_s, trigger, now=now)
+                            set_account_cooldown(
+                                work_state,
+                                active_email,
+                                now + q_s,
+                                trigger,
+                                now=now,
+                                group=args.group,
+                            )
                         ok, _res = switch_desktop_and_cli(
                             picked,
-                            state,
+                            work_state,
                             trigger,
                             active_email,
                             now=now,
@@ -379,7 +557,13 @@ def evaluate_pool_once(args, state, now=None, dry_run=False, init_log_eof=True, 
                         )
                         action = "switched" if ok else "error"
                         if not ok:
+                            if prev_cds is None:
+                                work_state.pop("account_cooldowns", None)
+                            else:
+                                work_state["account_cooldowns"] = prev_cds
                             decision = "switch_failed"
+                            if healed:
+                                save_state(work_state)
         else:
             in_sync_cli = (
                 bool(cli_email)
@@ -391,32 +575,45 @@ def evaluate_pool_once(args, state, now=None, dry_run=False, init_log_eof=True, 
                 target_acct = desktop_acct
                 note = "桌面端健康，仅对齐 CLI 凭据（不重启桌面端）"
                 if not dry_run:
-                    state.pop("pending_switch", None)
-                    sync_cli_only(
+                    work_state.pop("pending_switch", None)
+                    ok_cli, res_cli = _safe_sync_cli_only(
                         desktop_acct,
+                        cli_email,
                         no_reload=args.no_reload,
                         sync_cursor_flag=sync_cursor_flag,
                         force=args.force,
                     )
-                    save_state(state)
-                    log("CLI_SYNC_TO_DESKTOP %s -> %s" % (cli_email, desktop_email))
-                    action = "cli_synced"
+                    if ok_cli:
+                        save_state(work_state)
+                        log("CLI_SYNC_TO_DESKTOP %s -> %s" % (cli_email, desktop_email))
+                        action = "cli_synced"
+                    else:
+                        decision = "switch_failed"
+                        action = "error"
+                        note = res_cli.get("error") or "CLI 凭据同步失败"
+                        save_state(work_state)
             else:
                 decision = "pool_keep"
                 target_acct = active_acct
                 if not dry_run:
-                    state.pop("pending_switch", None)
+                    work_state.pop("pending_switch", None)
                     if args.force and active_acct is not None:
-                        sync_cli_only(
+                        ok_cli, res_cli = _safe_sync_cli_only(
                             active_acct,
+                            cli_email,
                             no_reload=args.no_reload,
                             sync_cursor_flag=sync_cursor_flag,
                             force=True,
                         )
-                        action = "forced"
+                        if ok_cli:
+                            action = "forced"
+                        else:
+                            decision = "switch_failed"
+                            action = "error"
+                            note = res_cli.get("error") or "CLI 强制同步失败"
                     elif cli_only and sync_cursor_flag and active_acct is not None:
                         sync_cursor(active_acct)
-                    save_state(state)
+                    save_state(work_state)
 
     want_email = target_acct.get("email") if target_acct else None
     if cli_only:
@@ -439,6 +636,7 @@ def evaluate_pool_once(args, state, now=None, dry_run=False, init_log_eof=True, 
         "zero_models": active_score.get("zero_models") or [],
         "stale": active_score["stale"],
     }
+    cds = work_state.get("account_cooldowns") or {}
     status = {
         "ok": True,
         "mode": args.mode,
@@ -460,8 +658,16 @@ def evaluate_pool_once(args, state, now=None, dry_run=False, init_log_eof=True, 
         "active_quota": score_summary,
         "desktop_quota": score_summary,
         "cooldowns": cds,
-        "pending_switch": state.get("pending_switch"),
-        "pool": describe_table(full_table, desktop_email, cli_email, cooldowns=cds, now=now, threshold=args.threshold),
+        "pending_switch": work_state.get("pending_switch"),
+        "pool": describe_table(
+            full_table,
+            desktop_email,
+            cli_email,
+            cooldowns=cds,
+            now=now,
+            threshold=score_threshold,
+            group=args.group,
+        ),
         "note": note or None,
     }
     if schema_drift:
@@ -537,7 +743,7 @@ def _evaluate_legacy(args, state, now, dry_run=False):
         "threshold": args.threshold,
         "quota_group": args.group,
         "warning": "schema_drift" if schema_drift else None,
-        "pool": describe_table(table, meta.get("raw_email"), have_email, cooldowns=cds, now=now, threshold=args.threshold),
+        "pool": describe_table(table, meta.get("raw_email"), have_email, cooldowns=cds, now=now, threshold=args.threshold, group=args.group),
         "note": note,
     }, (0 if in_sync else 2)
 
@@ -669,9 +875,13 @@ def _handle_rotate(args):
     with acquire_lock(nonblocking=False):
         now = time.time()
         state = load_state()
-        cds = prune_cooldowns(state, now=now)
         cli_email, _ = cli_identity()
         by_email = {(a.get("email") or "").lower(): a for a in list_accounts()}
+        healed = reconcile_cooldowns(state, by_email, args.group, args.threshold, now=now)
+        cds = state.get("account_cooldowns") or {}
+        if healed:
+            log("COOLDOWN_RECONCILE %s" % ", ".join("%s:%s" % (em, act) for em, act in healed))
+            save_state(state)
 
         if cli_only:
             desktop_email = None
@@ -765,6 +975,7 @@ def _handle_rotate(args):
                     cooldowns=cds,
                     now=now,
                     threshold=args.threshold,
+                    group=args.group,
                 ),
             }
             _emit(
@@ -785,7 +996,15 @@ def _handle_rotate(args):
             quarantine_s = MIN_QUARANTINE_SECONDS
 
         if cur_email and quarantine_s > 0:
-            set_account_cooldown(state, cur_email, now + quarantine_s, trigger, now=now)
+            cooldown_group = args.group if rotate_reason == "quota_error" else None
+            set_account_cooldown(
+                state,
+                cur_email,
+                now + quarantine_s,
+                trigger,
+                now=now,
+                group=cooldown_group,
+            )
 
         ok, res = switch_desktop_and_cli(
             best,
@@ -881,8 +1100,10 @@ def run_watch(args):
     signal.signal(signal.SIGINT, _on_stop)
     signal.signal(signal.SIGUSR1, _on_wake)
 
-    log("WATCH 启动 (mode=%s, cli_only=%s, threshold=%.2f, poll=%.1fs, quota_poll=%.1fs, extra_logs=%d)" % (
-        args.mode, cli_only, args.threshold, args.poll_seconds, args.quota_poll_seconds, len(extra_logs),
+    watch_stairs = parse_stair_thresholds(getattr(args, "stair_thresholds", None), group=args.group)
+    stairs_str = ",".join("%.2f" % x for x in watch_stairs) if watch_stairs else "off"
+    log("WATCH 启动 (mode=%s, cli_only=%s, threshold=%.2f, stairs=%s, poll=%.1fs, quota_poll=%.1fs, extra_logs=%d)" % (
+        args.mode, cli_only, args.threshold, stairs_str, args.poll_seconds, args.quota_poll_seconds, len(extra_logs),
     ))
 
     with acquire_lock(nonblocking=False):

@@ -37,7 +37,17 @@ def decode_email(id_token):
         claims = json.loads(base64.urlsafe_b64decode(seg.encode("ascii")).decode("utf-8"))
     except Exception:
         return None
-    return claims.get("email")
+    return claims.get("email") if isinstance(claims, dict) else None
+
+
+def extract_id_token_email(id_token):
+    if not id_token or not isinstance(id_token, str):
+        return ""
+    parts = id_token.split(".")
+    if len(parts) != 3:
+        return ""
+    email = decode_email(id_token)
+    return str(email or "").strip().lower()
 
 
 def cli_identity():
@@ -74,6 +84,9 @@ def desired_payloads(acct):
     access = tok["access_token"]
     refresh = tok["refresh_token"]
     id_token = tok.get("id_token") or ""
+    id_tok_email = extract_id_token_email(id_token)
+    if id_tok_email and email and id_tok_email != str(email).strip().lower():
+        raise RuntimeError("Identity mismatch: JWT email does not match account email")
     token_type = tok.get("token_type") or "Bearer"
     expires_in = int(tok.get("expires_in") or 3599)
     expiry_ts = tok.get("expiry_timestamp")
@@ -203,12 +216,13 @@ def sync_cli_only(acct, no_reload=False, sync_cursor_flag=True, force=False):
     want_email = acct.get("email")
     have_email, _ = cli_identity()
     in_sync = bool(have_email) and have_email.strip().lower() == (want_email or "").strip().lower()
-    cursor_synced = sync_cursor(acct) if sync_cursor_flag else False
 
     if in_sync and not force:
-        return {"action": "none", "hub_reload": False, "cursor_synced": cursor_synced, "backups": 0}
+        cursor_synced = sync_cursor(acct) if sync_cursor_flag else False
+        return {"action": "none", "hub_reload": False, "cursor_synced": cursor_synced, "backups": 0, "verified": True}
 
     payloads = desired_payloads(acct)
+    cursor_synced = sync_cursor(acct) if sync_cursor_flag else False
     backups = []
     for path, payload in payloads.items():
         b = backup_file(path)
@@ -216,8 +230,19 @@ def sync_cli_only(acct, no_reload=False, sync_cursor_flag=True, force=False):
             backups.append(b)
         atomic_write_json(path, payload)
 
-    reloaded = False if no_reload else bump_hub_reload(want_email)
-    return {"action": "synced", "hub_reload": reloaded, "cursor_synced": cursor_synced, "backups": len(backups)}
+    verify_email, _ = cli_identity()
+    verified = bool(verify_email) and verify_email.strip().lower() == (want_email or "").strip().lower()
+    if not verified:
+        log("ERROR CLI 凭据写入后回读校验失败: want=%s got=%s" % (want_email, verify_email or "?"))
+
+    reloaded = False if (no_reload or not verified) else bump_hub_reload(want_email)
+    return {
+        "action": "synced",
+        "hub_reload": reloaded,
+        "cursor_synced": cursor_synced,
+        "backups": len(backups),
+        "verified": verified,
+    }
 
 
 def switch_classic_via_tools(acct, timeout=30):
@@ -279,6 +304,13 @@ def switch_desktop_and_cli(
 ):
     now = now if now is not None else time.time()
     want_email = acct.get("email")
+    try:
+        desired_payloads(acct)
+    except RuntimeError as exc:
+        err = redact_text(exc)
+        log("ERROR 切换前凭据校验失败 (%s -> %s): %s" % (from_email, want_email, err))
+        return False, {"error": err}
+
     if not cli_only:
         ok, err = switch_classic_via_tools(acct)
         if not ok:
@@ -286,6 +318,11 @@ def switch_desktop_and_cli(
             return False, {"error": err}
 
     cli_res = sync_cli_only(acct, no_reload=no_reload, sync_cursor_flag=sync_cursor_flag, force=force)
+    if not cli_res.get("verified", True):
+        err = "CLI 凭据写入后回读校验失败"
+        log("ERROR %s (%s -> %s)" % (err, from_email, want_email))
+        return False, {"error": err}
+
     reap_orphan_sidecars()
     advance_log_cursors_to_eof(state, cli_only=cli_only, extra_logs=extra_logs)
 

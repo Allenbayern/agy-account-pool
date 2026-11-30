@@ -3,9 +3,17 @@
 
 import datetime as _dt
 import os
+import re
 import time
 
-from .config import STALE_SECONDS, get_paths, is_account_allowed, read_json
+from .config import (
+    DEFAULT_QUARANTINE_SECONDS,
+    MIN_QUARANTINE_SECONDS,
+    STALE_SECONDS,
+    get_paths,
+    is_account_allowed,
+    read_json,
+)
 
 
 def parse_iso_utc(ts_str):
@@ -135,26 +143,39 @@ def tools_active_account(source="classic"):
     return acct, "", meta
 
 
+def normalize_group(group):
+    raw = (group or "").strip().lower()
+    if not raw:
+        return "gemini"
+    if raw == "all":
+        return "all"
+    if "argon" in raw or "orchestrator" in raw:
+        return "argon"
+    if "gemini" in raw:
+        return "gemini"
+    if "claude" in raw or "gpt" in raw:
+        return "claude"
+    return raw
+
+
+def is_free_tier(acct):
+    quota = (acct or {}).get("quota") or {}
+    tier = (acct or {}).get("subscription_tier") or (acct or {}).get("tier") or quota.get("subscription_tier") or ""
+    return str(tier).strip().lower() in ("free", "free_tier", "free-tier")
+
+
 def select_group(quota, prefer="gemini"):
     groups = [g for g in (quota.get("quota_groups") or []) if isinstance(g, dict)]
     if not groups:
         return None
-    key = (prefer or "").strip().lower()
+    key = normalize_group(prefer) if prefer is not None else ""
     if not key or key == "all":
         return None
-    if key == "gemini":
-        for g in groups:
-            name = str(g.get("display_name") or g.get("name") or g.get("group") or "").lower()
-            if "gemini" in name and "argon" not in name:
-                return g
     for g in groups:
-        name = str(g.get("display_name") or g.get("name") or g.get("group") or "").lower()
-        if key == "claude":
-            if "claude" in name or "gpt" in name:
-                return g
-        elif key in name:
+        name = str(g.get("display_name") or g.get("name") or g.get("group") or "")
+        if normalize_group(name) == key:
             return g
-    return groups[0]
+    return None
 
 
 def _model_matches_group(model_name, group):
@@ -173,13 +194,15 @@ def _model_matches_group(model_name, group):
     return key in name
 
 
-def models_min_score(quota, group="gemini", threshold=0.15):
+def models_min_score(quota, group="gemini", threshold=0.15, now=None, observed_ts=0):
     models = quota.get("models") or []
     fracs = []
     zero_models = []
     low_resets = []
+    projected = False
     thresh_val = 0.15 if threshold is None else max(0.0, float(threshold))
     low_pct_cutoff = thresh_val * 100.0
+    obs_ts = float(observed_ts or 0)
     for m in models:
         if not isinstance(m, dict):
             continue
@@ -190,16 +213,20 @@ def models_min_score(quota, group="gemini", threshold=0.15):
         if not isinstance(pct, (int, float)):
             continue
         frac = max(0.0, min(1.0, float(pct) / 100.0))
-        fracs.append(frac)
-        if pct <= 0:
-            zero_models.append(name)
         rts = parse_iso_utc(m.get("reset_time"))
-        if rts is not None and pct <= low_pct_cutoff:
-            low_resets.append(rts)
+        if now is not None and frac < 1.0 and rts is not None and obs_ts > 0 and obs_ts < rts <= now:
+            frac = 1.0
+            projected = True
+        else:
+            if pct <= 0:
+                zero_models.append(name)
+            if rts is not None and pct <= low_pct_cutoff:
+                low_resets.append(rts)
+        fracs.append(frac)
     if not fracs:
-        return None, [], None
+        return None, [], None, False
     bottleneck_reset = max(low_resets) if low_resets else None
-    return min(fracs), zero_models, bottleneck_reset
+    return min(fracs), zero_models, bottleneck_reset, projected
 
 
 def format_duration_short(seconds):
@@ -220,54 +247,162 @@ def format_duration_short(seconds):
     return "%ds" % s
 
 
+def _models_limiting_reset(quota, group="gemini", now=None, observed_ts=0):
+    models = quota.get("models") or []
+    obs_ts = float(observed_ts or 0)
+    limiting_frac = None
+    limiting_resets = []
+    for m in models:
+        if not isinstance(m, dict):
+            continue
+        name = str(m.get("name") or "")
+        if not _model_matches_group(name, group):
+            continue
+        pct = m.get("percentage")
+        if not isinstance(pct, (int, float)):
+            continue
+        frac = max(0.0, min(1.0, float(pct) / 100.0))
+        rts = parse_iso_utc(m.get("reset_time"))
+        if now is not None and frac < 1.0 and rts is not None and obs_ts > 0 and obs_ts < rts <= now:
+            frac = 1.0
+            rts = None
+        if limiting_frac is None or frac < limiting_frac - 1e-9:
+            limiting_frac = frac
+            limiting_resets = [rts] if rts is not None else []
+        elif abs(frac - limiting_frac) <= 1e-9 and rts is not None:
+            limiting_resets.append(rts)
+    if not limiting_resets:
+        return None
+    if now is not None:
+        future = [r for r in limiting_resets if r > now]
+        if future:
+            return min(future)
+    return max(limiting_resets)
+
+
+def _unknown_score(tier_incompatible=False):
+    return {
+        "known": False,
+        "min_frac": None,
+        "weekly_5h": None,
+        "w5h_frac": None,
+        "w5h_reset_ts": None,
+        "weekly_frac": None,
+        "weekly_reset_ts": None,
+        "active_weekly_ready": False,
+        "projected_reset": False,
+        "tier_incompatible": bool(tier_incompatible),
+        "models_min_frac": None,
+        "effective_frac": None,
+        "zero_models": [],
+        "reset_ts": None,
+        "reset_left_s": 0,
+        "bottleneck_window": None,
+        "bottleneck_reset_ts": None,
+        "bottleneck_reset_left_s": 0,
+        "stale": True,
+        "group_name": None,
+        "has_weekly_bucket": False,
+        "newest_observed_ts": 0,
+    }
+
+
 def quota_score(acct, now=None, group="gemini", threshold=0.15):
     now = now if now is not None else time.time()
     quota = (acct or {}).get("quota") or {}
+    norm_group = normalize_group(group) if group is not None else ""
+    if norm_group == "argon" and is_free_tier(acct):
+        return _unknown_score(tier_incompatible=True)
+
     chosen = select_group(quota, group)
-    groups = [chosen] if chosen else [g for g in (quota.get("quota_groups") or []) if isinstance(g, dict)]
+    if norm_group in ("", "all"):
+        groups = [g for g in (quota.get("quota_groups") or []) if isinstance(g, dict)]
+    else:
+        groups = [chosen] if chosen else []
+
     fracs, windowed, observed, low_resets, future_low_resets = [], [], [], [], []
+    w5h_vals, weekly_vals, weekly_resets = [], [], []
+    w5h_resets_future, w5h_resets_all, weekly_resets_future = [], [], []
+    has_weekly = False
+    bucket_projected = False
     low_cutoff = 0.15 if threshold is None else max(0.0, float(threshold))
+    fallback_obs_ts = float(quota.get("last_updated") or 0)
     for g in groups:
         for b in (g.get("buckets") or []):
             if not isinstance(b, dict):
                 continue
+            win = b.get("window")
+            if win == "weekly":
+                has_weekly = True
             frac = b.get("remaining_fraction")
             if not isinstance(frac, (int, float)):
                 continue
             fval = float(frac)
-            fracs.append(fval)
             obs = b.get("observed_at")
             if isinstance(obs, (int, float)):
-                observed.append(obs / 1000.0)
-            if b.get("window") in ("5h", "weekly"):
-                windowed.append(fval)
+                obs_ts = obs / 1000.0
+                observed.append(obs_ts)
+            else:
+                obs_ts = fallback_obs_ts
             rts = parse_iso_utc(b.get("reset_time"))
-            if rts is not None and fval <= low_cutoff:
+            expired_proj = False
+            if fval < 1.0 and rts is not None and obs_ts > 0 and obs_ts < rts <= now:
+                fval = 1.0
+                bucket_projected = True
+                expired_proj = True
+            elif rts is not None and fval <= low_cutoff:
                 low_resets.append(rts)
                 if rts > now:
                     future_low_resets.append(rts)
+            fracs.append(fval)
+            if win in ("5h", "weekly"):
+                windowed.append(fval)
+            if win == "5h":
+                w5h_vals.append(fval)
+                if rts is not None and not expired_proj:
+                    w5h_resets_all.append(rts)
+                    if rts > now:
+                        w5h_resets_future.append(rts)
+            elif win == "weekly":
+                weekly_vals.append(fval)
+                if rts is not None:
+                    weekly_resets.append(rts)
+                    if (not expired_proj) and rts > now:
+                        weekly_resets_future.append(rts)
 
-    models_min, zero_models, model_reset = models_min_score(quota, group=group, threshold=low_cutoff)
+    newest = max(observed) if observed else fallback_obs_ts
+    models_min, zero_models, model_reset, model_projected = models_min_score(
+        quota,
+        group=group,
+        threshold=low_cutoff,
+        now=now,
+        observed_ts=newest,
+    )
     if not fracs and models_min is None:
-        return {
-            "known": False,
-            "min_frac": None,
-            "weekly_5h": None,
-            "models_min_frac": None,
-            "effective_frac": None,
-            "zero_models": [],
-            "reset_ts": None,
-            "reset_left_s": 0,
-            "stale": True,
-            "group_name": None,
-        }
+        return _unknown_score()
 
     weekly_5h = (min(windowed) if windowed else min(fracs)) if fracs else None
     min_frac = min(fracs) if fracs else models_min
     eff_candidates = [v for v in (weekly_5h, models_min) if v is not None]
     effective_frac = min(eff_candidates) if eff_candidates else None
+    projected_reset = bool(bucket_projected or model_projected)
 
-    newest = max(observed) if observed else (quota.get("last_updated") or 0)
+    w5h_frac = min(w5h_vals) if w5h_vals else None
+    w5h_reset_ts = min(w5h_resets_future) if w5h_resets_future else (max(w5h_resets_all) if w5h_resets_all else None)
+    weekly_frac = min(weekly_vals) if weekly_vals else None
+    weekly_reset_ts = max(weekly_resets) if weekly_resets else None
+    weekly_future_reset_ts = max(weekly_resets_future) if weekly_resets_future else None
+    min_ready = max(low_cutoff, 0.15)
+    active_weekly_ready = bool(
+        has_weekly
+        and (not projected_reset)
+        and weekly_frac is not None
+        and (min_ready <= weekly_frac < 1.0)
+        and (weekly_reset_ts is not None and weekly_reset_ts > now)
+        and (w5h_frac is None or w5h_frac >= min_ready)
+        and (effective_frac is not None and effective_frac >= min_ready)
+    )
+
     stale = (not newest) or ((now - newest) > STALE_SECONDS)
 
     # Pick the bottleneck reset time ONLY from depleted/low windows (fval <= low_cutoff).
@@ -286,17 +421,82 @@ def quota_score(acct, now=None, group="gemini", threshold=0.15):
 
     reset_left_s = max(0, int(chosen_reset - now)) if (chosen_reset is not None and chosen_reset > now) else 0
 
+    bottleneck_window = None
+    bn_ts = None
+    if w5h_frac is None and weekly_frac is None:
+        bottleneck_window = None
+        bn_ts = None
+    elif weekly_frac is None:
+        bottleneck_window = "5h"
+        bn_ts = w5h_reset_ts
+    elif w5h_frac is None:
+        bottleneck_window = "weekly"
+        bn_ts = weekly_future_reset_ts or weekly_reset_ts
+    elif weekly_frac < w5h_frac - 1e-9:
+        bottleneck_window = "weekly"
+        bn_ts = weekly_future_reset_ts or weekly_reset_ts
+    elif w5h_frac < weekly_frac - 1e-9:
+        bottleneck_window = "5h"
+        bn_ts = w5h_reset_ts
+    else:
+        w5h_f = w5h_reset_ts if (w5h_reset_ts is not None and w5h_reset_ts > now) else None
+        wk_f = weekly_future_reset_ts
+        if w5h_frac >= 1.0 - 1e-9:
+            if w5h_f is not None and (wk_f is None or w5h_f <= wk_f):
+                bottleneck_window, bn_ts = "5h", w5h_f
+            elif wk_f is not None:
+                bottleneck_window, bn_ts = "weekly", wk_f
+        elif w5h_frac <= 0.0 + 1e-9:
+            if wk_f is not None and (w5h_f is None or wk_f >= w5h_f):
+                bottleneck_window, bn_ts = "weekly", wk_f
+            elif w5h_f is not None:
+                bottleneck_window, bn_ts = "5h", w5h_f
+            else:
+                bottleneck_window, bn_ts = "weekly", (weekly_reset_ts or w5h_reset_ts)
+        else:
+            if wk_f is not None:
+                bottleneck_window, bn_ts = "weekly", wk_f
+            elif w5h_f is not None:
+                bottleneck_window, bn_ts = "5h", w5h_f
+            else:
+                bottleneck_window, bn_ts = "weekly", (weekly_reset_ts or w5h_reset_ts)
+
+    if models_min is not None and (weekly_5h is None or models_min < weekly_5h - 1e-9):
+        lm_ts = _models_limiting_reset(quota, group=group, now=now, observed_ts=newest)
+        if lm_ts is not None and lm_ts > now:
+            bottleneck_window = "model"
+            bn_ts = lm_ts
+
+    bottleneck_reset_left_s = max(0, int(bn_ts - now)) if (bn_ts is not None and bn_ts > now) else 0
+
+    group_name = (
+        str((chosen or {}).get("display_name") or (chosen or {}).get("name") or "")
+        or (norm_group if norm_group not in ("", "all") else "all")
+    )
+
     return {
         "known": True,
         "min_frac": min_frac,
         "weekly_5h": weekly_5h,
+        "w5h_frac": w5h_frac,
+        "w5h_reset_ts": w5h_reset_ts,
+        "weekly_frac": weekly_frac,
+        "weekly_reset_ts": weekly_reset_ts,
+        "active_weekly_ready": active_weekly_ready,
+        "projected_reset": projected_reset,
+        "tier_incompatible": False,
         "models_min_frac": models_min,
         "effective_frac": effective_frac,
         "zero_models": zero_models,
         "reset_ts": chosen_reset,
         "reset_left_s": reset_left_s,
+        "bottleneck_window": bottleneck_window,
+        "bottleneck_reset_ts": bn_ts,
+        "bottleneck_reset_left_s": bottleneck_reset_left_s,
         "stale": stale,
-        "group_name": str((chosen or {}).get("display_name") or (chosen or {}).get("name") or "all"),
+        "group_name": group_name,
+        "has_weekly_bucket": has_weekly,
+        "newest_observed_ts": newest,
     }
 
 
@@ -310,25 +510,58 @@ def prune_cooldowns(state, now=None):
     for email, info in cds.items():
         if not isinstance(info, dict):
             continue
-        until = info.get("until") or 0
-        if until > now:
-            alive[email.lower()] = info
+        em_low = email.strip().lower()
+        if not em_low:
+            continue
+        top_until = info.get("until") or 0
+        raw_groups = info.get("groups")
+        live_groups = {}
+        if isinstance(raw_groups, dict):
+            for g_key, g_info in raw_groups.items():
+                if not isinstance(g_info, dict):
+                    continue
+                g_until = g_info.get("until") or 0
+                if g_until > now:
+                    live_groups[normalize_group(g_key)] = g_info
+        if top_until > now and live_groups:
+            entry = dict(info)
+            entry["groups"] = live_groups
+            alive[em_low] = entry
+        elif top_until > now:
+            entry = dict(info)
+            entry.pop("groups", None)
+            alive[em_low] = entry
+        elif live_groups:
+            alive[em_low] = {"groups": live_groups}
     state["account_cooldowns"] = alive
     return alive
 
 
-def set_account_cooldown(state, email, until_ts, reason, now=None):
+def set_account_cooldown(state, email, until_ts, reason, now=None, group=None):
     if not email:
         return
     now = now if now is not None else time.time()
     cds = prune_cooldowns(state, now=now)
     key = email.strip().lower()
     prev = cds.get(key) or {}
+    norm_g = normalize_group(group) if group is not None else None
+    if norm_g and norm_g != "all":
+        groups = dict(prev.get("groups") or {})
+        prev_g = groups.get(norm_g) or {}
+        until = max(int(until_ts), int(prev_g.get("until") or 0))
+        groups[norm_g] = {"until": until, "reason": str(reason), "set_at": int(now)}
+        entry = dict(prev)
+        entry["groups"] = groups
+        cds[key] = entry
+        return
     until = max(int(until_ts), int(prev.get("until") or 0))
-    cds[key] = {"until": until, "reason": str(reason), "set_at": int(now)}
+    entry = {"until": until, "reason": str(reason), "set_at": int(now)}
+    if isinstance(prev.get("groups"), dict) and prev["groups"]:
+        entry["groups"] = dict(prev["groups"])
+    cds[key] = entry
 
 
-def quarantine_left(state_or_cds, email, now=None):
+def quarantine_left(state_or_cds, email, now=None, group=None):
     if not email:
         return 0
     now = now if now is not None else time.time()
@@ -338,7 +571,46 @@ def quarantine_left(state_or_cds, email, now=None):
     info = cds.get(email.strip().lower())
     if not isinstance(info, dict):
         return 0
-    return max(0, int((info.get("until") or 0) - now))
+    norm_g = normalize_group(group) if group is not None else None
+    if norm_g and norm_g != "all":
+        groups = info.get("groups")
+        if isinstance(groups, dict):
+            g_info = groups.get(norm_g)
+            g_until = (g_info.get("until") or 0) if isinstance(g_info, dict) else 0
+            top_until = info.get("until") or 0
+            return max(0, int(max(g_until, top_until) - now))
+        return max(0, int((info.get("until") or 0) - now))
+    max_until = info.get("until") or 0
+    groups = info.get("groups")
+    if isinstance(groups, dict):
+        for g_info in groups.values():
+            if isinstance(g_info, dict):
+                max_until = max(max_until, g_info.get("until") or 0)
+    return max(0, int(max_until - now))
+
+
+def account_cooldown_until_set(state_or_cds, email, now=None):
+    if not email:
+        return []
+    now = now if now is not None else time.time()
+    cds = state_or_cds.get("account_cooldowns", state_or_cds) if isinstance(state_or_cds, dict) else {}
+    if not isinstance(cds, dict):
+        return []
+    info = cds.get(email.strip().lower())
+    if not isinstance(info, dict):
+        return []
+    untils = []
+    top_until = info.get("until") or 0
+    if top_until > now:
+        untils.append(int(top_until))
+    groups = info.get("groups")
+    if isinstance(groups, dict):
+        for g_info in groups.values():
+            if isinstance(g_info, dict):
+                g_until = g_info.get("until") or 0
+                if g_until > now:
+                    untils.append(int(g_until))
+    return untils
 
 
 def _above_threshold(eff, threshold):
@@ -346,6 +618,137 @@ def _above_threshold(eff, threshold):
         return False
     thresh_val = 0.15 if threshold is None else max(0.0, float(threshold))
     return eff > thresh_val
+
+
+def _group_low_reset_times(acct, group, now, threshold=0.15):
+    """Collect reset timestamps from low buckets and score reset_ts for a given group."""
+    score = quota_score(acct, now=now, group=group, threshold=threshold)
+    if not score["known"] or _above_threshold(score.get("effective_frac"), threshold):
+        return score, []
+    resets = []
+    if score.get("reset_ts"):
+        resets.append(score["reset_ts"])
+    quota = (acct or {}).get("quota") or {}
+    low_cutoff = 0.15 if threshold is None else max(0.0, float(threshold))
+    chosen = select_group(quota, group)
+    if chosen and normalize_group(chosen.get("display_name") or chosen.get("name") or chosen.get("group")) == normalize_group(group):
+        for b in (chosen.get("buckets") or []):
+            if not isinstance(b, dict):
+                continue
+            frac = b.get("remaining_fraction")
+            if isinstance(frac, (int, float)) and float(frac) <= low_cutoff:
+                rts = parse_iso_utc(b.get("reset_time"))
+                if rts is not None:
+                    resets.append(rts)
+    return score, resets
+
+
+_CLAUDE_LINE_RE = re.compile(r"(?i)(?:\bclaude\b|claude[-_/\s]|sonnet|opus|haiku)")
+_GEMINI_LINE_RE = re.compile(r"(?i)(?:(?<!\.)\bgemini\b(?!\s*/)|(?<!\.)gemini[-_\s]|hydrogen|neon|carbon)")
+
+
+def infer_429_group(acct, target_group, hit_reset_secs, now, threshold=0.15, tolerance_s=300, line_summary=""):
+    """Infer which quota group a generic 429 error belongs to using line keywords or reset-time matching."""
+    norm_target = normalize_group(target_group)
+    if norm_target != "all" and line_summary:
+        if _CLAUDE_LINE_RE.search(line_summary) and not _GEMINI_LINE_RE.search(line_summary):
+            return "claude", "line_keyword_claude"
+    if not acct or not hit_reset_secs or hit_reset_secs <= 0 or norm_target == "all":
+        return norm_target, "default"
+    hit_reset_ts = float(now) + float(hit_reset_secs)
+    target_score, target_resets = _group_low_reset_times(acct, norm_target, now, threshold=threshold)
+    if any(abs(rts - hit_reset_ts) <= tolerance_s for rts in target_resets):
+        return norm_target, "target_group_reset_match"
+    target_alive = bool(
+        target_score["known"]
+        and (
+            _above_threshold(target_score.get("effective_frac"), threshold)
+            or ((target_score.get("effective_frac") or 0.0) > 0.0 and not target_score.get("zero_models"))
+        )
+    )
+    if target_alive:
+        quota = acct.get("quota") or {}
+        other_cutoff = max(0.05, 0.15 if threshold is None else float(threshold))
+        seen = set()
+        for g in (quota.get("quota_groups") or []):
+            if not isinstance(g, dict):
+                continue
+            other_g = normalize_group(g.get("display_name") or g.get("name") or g.get("group"))
+            if other_g not in ("gemini", "claude") or other_g == norm_target or other_g in seen:
+                continue
+            seen.add(other_g)
+            _other_score, other_resets = _group_low_reset_times(acct, other_g, now, threshold=other_cutoff)
+            if any(abs(rts - hit_reset_ts) <= tolerance_s for rts in other_resets):
+                return other_g, "other_group_reset_match"
+    return norm_target, "default"
+
+
+def reconcile_cooldowns(state, accounts_by_email, group, threshold, now=None, tolerance_s=300):
+    """Migrate legacy cross-group cooldowns and heal stale long locks contradicted by fresh snapshots."""
+    now = now if now is not None else time.time()
+    norm_group = normalize_group(group)
+    cds = prune_cooldowns(state, now=now)
+    if norm_group == "all" or not isinstance(accounts_by_email, dict):
+        return []
+    healed = []
+    for em_low, info in list(cds.items()):
+        acct = accounts_by_email.get(em_low)
+        if not acct:
+            continue
+        target_score = quota_score(acct, now=now, group=norm_group, threshold=threshold)
+        target_alive = bool(target_score["known"] and _above_threshold(target_score.get("effective_frac"), threshold))
+        has_groups = isinstance(info.get("groups"), dict) and bool(info["groups"])
+        is_legacy = ("until" in info) and (not has_groups)
+
+        # Case A: migrate legacy unscoped cooldown matching another depleted group's reset time.
+        if (
+            is_legacy
+            and norm_group in ("gemini", "claude")
+            and str(info.get("reason") or "") not in ("manual_rotate", "rotate_manual")
+            and target_alive
+            and (not target_score.get("stale"))
+            and (not target_score.get("projected_reset"))
+        ):
+            other_g = "claude" if norm_group == "gemini" else "gemini"
+            _other_score, other_resets = _group_low_reset_times(acct, other_g, now, threshold=threshold)
+            legacy_until = int(info.get("until") or 0)
+            if any(abs(rts - legacy_until) <= tolerance_s for rts in other_resets):
+                cds[em_low] = {
+                    "groups": {
+                        other_g: {
+                            "until": legacy_until,
+                            "reason": str(info.get("reason") or "migrated"),
+                            "set_at": int(info.get("set_at") or 0),
+                        }
+                    }
+                }
+                healed.append((em_low, "migrated_to_%s" % other_g))
+                continue
+
+        # Case B: heal stale/misattributed long lock when fresh snapshot shows target group healthy.
+        entry = info if is_legacy else (info.get("groups") or {}).get(norm_group)
+        if isinstance(entry, dict) and (entry.get("until") or 0) > now:
+            reason = str(entry.get("reason") or "")
+            set_at = int(entry.get("set_at") or 0)
+            until = int(entry.get("until") or 0)
+            if (
+                reason not in ("manual_rotate", "rotate_manual")
+                and set_at > 0
+                and (until - set_at) > DEFAULT_QUARANTINE_SECONDS
+                and target_alive
+                and (not target_score.get("stale"))
+                and (not target_score.get("projected_reset"))
+                and target_score.get("has_weekly_bucket")
+                and float(target_score.get("newest_observed_ts") or 0) > (set_at + 60)
+            ):
+                if is_legacy:
+                    cds.pop(em_low, None)
+                else:
+                    info["groups"].pop(norm_group, None)
+                    if (not info["groups"]) and ((info.get("until") or 0) <= now):
+                        cds.pop(em_low, None)
+                healed.append((em_low, "healed_%s" % norm_group))
+    return healed
 
 
 def pick_healthy(threshold, exclude_email=None, now=None, group="gemini", cooldowns=None, allow_fallback=False):
@@ -368,23 +771,25 @@ def pick_healthy(threshold, exclude_email=None, now=None, group="gemini", cooldo
 
     def rank(item):
         acct, s = item
-        q_left = quarantine_left(cds, acct.get("email"), now)
+        q_left = quarantine_left(cds, acct.get("email"), now, group=group)
         quarantined = 1 if (q_left > 0 or _is_reset_waiting(s)) else 0
         if not s["known"]:
-            return (quarantined, 2, 1, 0.0, 0.0, 0)
+            return (quarantined, 2, 1, 1, 1, 0.0, 0.0, 0)
         below = 0 if _above_threshold(s["effective_frac"], threshold) else 1
         fresh = 0 if not s["stale"] else 1
+        projected = 1 if s.get("projected_reset") else 0
+        active_weekly_rank = 0 if (below == 0 and s.get("active_weekly_ready")) else 1
         eff = s["effective_frac"] if s["effective_frac"] is not None else 0.0
         w5 = s["weekly_5h"] if s["weekly_5h"] is not None else 0.0
         r_left = int(s.get("reset_left_s") or 0)
-        return (quarantined, below, fresh, -eff, -w5, r_left)
+        return (quarantined, below, fresh, projected, active_weekly_rank, -eff, -w5, r_left)
 
     table.sort(key=rank)
     for acct, s in table:
         em = (acct.get("email") or "").lower()
         if excl and em == excl:
             continue
-        if quarantine_left(cds, em, now) > 0:
+        if quarantine_left(cds, em, now, group=group) > 0:
             continue
         if s["known"] and _above_threshold(s["effective_frac"], threshold):
             return acct, s, table
@@ -394,7 +799,9 @@ def pick_healthy(threshold, exclude_email=None, now=None, group="gemini", cooldo
             em = (acct.get("email") or "").lower()
             if excl and em == excl:
                 continue
-            if quarantine_left(cds, em, now) > 0:
+            if quarantine_left(cds, em, now, group=group) > 0:
+                continue
+            if s.get("tier_incompatible"):
                 continue
             if _is_reset_waiting(s):
                 continue
@@ -422,7 +829,7 @@ def pick_rotate_candidate(
     now = now if now is not None else time.time()
     cds = cooldowns if isinstance(cooldowns, dict) else {}
     excl = (exclude_email or "").strip().lower()
-    norm_group = (group or "gemini").strip().lower()
+    norm_group = normalize_group(group)
 
     fallback_acct, fallback_score, table = pick_healthy(
         threshold,
@@ -439,9 +846,11 @@ def pick_rotate_candidate(
         em = (acct.get("email") or "").lower()
         if excl and em == excl:
             continue
-        if quarantine_left(cds, em, now) > 0:
+        if quarantine_left(cds, em, now, group=group) > 0:
             continue
         if not (s["known"] and _above_threshold(s["effective_frac"], threshold)):
+            continue
+        if quarantine_left(cds, em, now, group="gemini") > 0:
             continue
         gem_s = quota_score(acct, now=now, group="gemini", threshold=threshold)
         if gem_s["known"] and _above_threshold(gem_s["effective_frac"], threshold):
@@ -450,7 +859,7 @@ def pick_rotate_candidate(
     return fallback_acct, fallback_score, table, "selected_account_gemini_below_threshold"
 
 
-def describe_table(table, desktop_email, cli_email, cooldowns=None, now=None, threshold=0.15):
+def describe_table(table, desktop_email, cli_email, cooldowns=None, now=None, threshold=0.15, group=None):
     now = now if now is not None else time.time()
     cds = cooldowns if isinstance(cooldowns, dict) else {}
     d_low = (desktop_email or "").strip().lower()
@@ -459,8 +868,9 @@ def describe_table(table, desktop_email, cli_email, cooldowns=None, now=None, th
     for acct, s in table:
         em = acct.get("email") or ""
         em_low = em.lower()
-        q_left = quarantine_left(cds, em_low, now)
+        q_left = quarantine_left(cds, em_low, now, group=group)
         r_left = int(s.get("reset_left_s") or 0)
+        bn_left = int(s.get("bottleneck_reset_left_s") or 0)
         below = bool(s.get("known") and not _above_threshold(s.get("effective_frac"), threshold))
         lock_left = max(q_left, r_left if below else 0)
         rows.append({
@@ -476,6 +886,10 @@ def describe_table(table, desktop_email, cli_email, cooldowns=None, now=None, th
             "reset_ts": s.get("reset_ts"),
             "reset_left_s": r_left,
             "reset_left_human": format_duration_short(r_left) if r_left > 0 else "",
+            "bottleneck_window": s.get("bottleneck_window"),
+            "bottleneck_reset_ts": s.get("bottleneck_reset_ts"),
+            "bottleneck_reset_left_s": bn_left,
+            "bottleneck_reset_left_human": format_duration_short(bn_left) if bn_left > 0 else "",
             "lock_left_s": lock_left,
             "lock_left_human": format_duration_short(lock_left) if lock_left > 0 else "",
             "below_threshold": below,
