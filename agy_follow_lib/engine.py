@@ -13,6 +13,7 @@ import time
 import traceback
 
 from .config import (
+    DEFAULT_MANUAL_PIN_TTL_SECONDS,
     DEFAULT_QUARANTINE_SECONDS,
     MAX_QUARANTINE_SECONDS,
     MIN_QUARANTINE_SECONDS,
@@ -30,8 +31,9 @@ from .config import (
     redact_text,
     save_state,
 )
-from .monitor import is_desktop_busy, scan_logs_for_quota_errors
+from .monitor import advance_log_cursors_to_eof, is_desktop_busy, scan_logs_for_quota_errors
 from .quota import (
+    _group_low_reset_times,
     account_cooldown_until_set,
     advance_gemini_stage,
     align_gemini_stage_on_enter,
@@ -135,6 +137,160 @@ def _safe_sync_cli_only(acct, from_email, no_reload=False, sync_cursor_flag=True
     return True, res
 
 
+def _resolve_pin_ttl(args):
+    raw = getattr(args, "pin_ttl", None)
+    if raw is None:
+        return DEFAULT_MANUAL_PIN_TTL_SECONDS
+    try:
+        return max(0, int(raw))
+    except (TypeError, ValueError):
+        return DEFAULT_MANUAL_PIN_TTL_SECONDS
+
+
+def _is_pin_expired(pin_info, now):
+    if not isinstance(pin_info, dict):
+        return False
+    exp = pin_info.get("expires_at")
+    if exp is None:
+        return False
+    try:
+        return float(now) >= float(exp)
+    except (TypeError, ValueError):
+        return True
+
+
+def _format_manual_pin_status(pin_info, now=None):
+    now = now if now is not None else time.time()
+    if not isinstance(pin_info, dict) or not pin_info.get("email"):
+        return {
+            "active": False,
+            "email": None,
+            "source": None,
+            "pinned_at": None,
+            "expires_at": None,
+            "ttl_seconds": None,
+            "remaining_seconds": 0,
+        }
+    expires_at = pin_info.get("expires_at")
+    remaining = 0
+    if expires_at is not None:
+        try:
+            remaining = max(0, int(float(expires_at) - float(now)))
+        except (TypeError, ValueError):
+            remaining = 0
+    active = not _is_pin_expired(pin_info, now)
+    return {
+        "active": active,
+        "email": pin_info.get("email"),
+        "source": pin_info.get("source"),
+        "pinned_at": pin_info.get("pinned_at"),
+        "expires_at": expires_at,
+        "ttl_seconds": pin_info.get("ttl_seconds"),
+        "remaining_seconds": remaining if active else 0,
+    }
+
+
+def _is_claude_realtime_exhausted(acct, now):
+    if not acct:
+        return False
+    score = quota_score(acct, now=now, group="claude", threshold=0.0)
+    if not score["known"] or score["stale"]:
+        return False
+    eff = score.get("effective_frac")
+    models_min = score.get("models_min_frac")
+    return bool(
+        (eff is not None and eff <= 0.0)
+        or (models_min is not None and models_min <= 0.0)
+    )
+
+
+def _classify_delayed_prev_hit(work_state, hit, affected, aff_score, now, stair_enabled, pool_tier_floor, score_threshold):
+    last_ts = work_state.get("last_switch_ts") or 0
+    last_sw = work_state.get("last_switch") or {}
+    from_last = (last_sw.get("from") or "").lower()
+    to_last = (last_sw.get("to") or "").lower()
+    aff_low = (affected or "").lower()
+    since_last = now - last_ts
+
+    same_as_from = bool(aff_low and aff_low == from_last and since_last < MIN_SWITCH_INTERVAL_ERROR)
+    delayed_from_prev_reset = False
+    if aff_low and aff_low == to_last and since_last < max(MIN_SWITCH_INTERVAL_ERROR, 60) and hit.get("reset_secs"):
+        hit_until = now + int(hit["reset_secs"])
+        prev_untils = account_cooldown_until_set(work_state, from_last, now=now)
+        if any(abs(u - hit_until) <= 120 for u in prev_untils):
+            delayed_from_prev_reset = True
+
+    grace_floor = pool_tier_floor if (stair_enabled and pool_tier_floor is not None) else score_threshold
+    desktop_reload_grace = bool(
+        aff_low
+        and aff_low == to_last
+        and since_last < 10
+        and hit.get("source") == "desktop"
+        and aff_score["known"]
+        and aff_score.get("effective_frac") is not None
+        and aff_score["effective_frac"] > grace_floor
+    )
+    return same_as_from, delayed_from_prev_reset, desktop_reload_grace
+
+
+def _hit_is_claude_for_pin(
+    work_state,
+    hit,
+    aff_acct,
+    affected,
+    aff_score,
+    args,
+    now,
+    stair_enabled,
+    pool_tier_floor,
+    score_threshold,
+    stairs,
+    burn_through_s,
+    pin_email,
+    pinned_at,
+):
+    aff_low = (affected or "").strip().lower()
+    if not aff_low or aff_low != pin_email:
+        return False, 0
+    det_at = hit.get("detected_at")
+    if pinned_at is not None and det_at is not None:
+        try:
+            if float(det_at) < float(pinned_at):
+                return False, 0
+        except (TypeError, ValueError):
+            pass
+    same_as_from, delayed_from_prev_reset, _desktop_reload_grace = _classify_delayed_prev_hit(
+        work_state, hit, affected, aff_score, now, stair_enabled, pool_tier_floor, score_threshold
+    )
+    if same_as_from or delayed_from_prev_reset:
+        return False, 0
+    if stair_enabled:
+        aff_stage = get_account_stage_info(
+            work_state, affected, aff_score, stairs, burn_through_seconds=burn_through_s
+        )
+        infer_threshold = float(aff_stage["floor"])
+    else:
+        infer_threshold = float(score_threshold)
+    inferred_group, match_reason = infer_429_group(
+        aff_acct,
+        args.group,
+        hit.get("reset_secs"),
+        now,
+        threshold=infer_threshold,
+        line_summary=hit.get("line_summary") or "",
+    )
+    if inferred_group != "claude" and match_reason == "default" and aff_acct and hit.get("reset_secs"):
+        hit_reset_ts = float(now) + float(hit["reset_secs"])
+        _cs, claude_resets = _group_low_reset_times(aff_acct, "claude", now, threshold=1.0)
+        if any(abs(rts - hit_reset_ts) <= 300 for rts in claude_resets):
+            inferred_group = "claude"
+    if inferred_group != "claude":
+        return False, 0
+    claude_score = quota_score(aff_acct, now=now, group="claude", threshold=score_threshold) if aff_acct else _empty_score()
+    q_secs = _quarantine_secs_from_score(claude_score, now, hit_reset_secs=hit.get("reset_secs"))
+    return True, q_secs
+
+
 def run_jit(args):
     with acquire_lock(nonblocking=True) as acquired:
         if not acquired:
@@ -174,13 +330,25 @@ def run_jit(args):
             else:
                 cur_floor = float(args.threshold)
             cur_below = bool(cur_score["known"] and cur_eff is not None and cur_eff <= cur_floor)
+            pin_info = state.get("manual_pin")
+            pin_active = False
+            if isinstance(pin_info, dict) and cli_email and (pin_info.get("email") or "").strip().lower() == cli_email.strip().lower():
+                if _is_pin_expired(pin_info, now):
+                    state.pop("manual_pin", None)
+                    log("MANUAL_PIN_EXPIRED email=%s" % cli_email)
+                    save_state(state)
+                elif _is_claude_realtime_exhausted(cur_acct, now):
+                    state.pop("manual_pin", None)
+                    log("MANUAL_PIN_CLEARED email=%s reason=claude_quota_exhausted" % cli_email)
+                    save_state(state)
+                else:
+                    pin_active = True
             healthy = bool(
                 cli_email
                 and is_account_allowed(cli_email)
                 and cur_acct is not None
                 and usable(cur_acct)
-                and quarantine_left(cds, cli_email, now, group=args.group) <= 0
-                and not cur_below
+                and (pin_active or (quarantine_left(cds, cli_email, now, group=args.group) <= 0 and not cur_below))
             )
             if not healthy:
                 if jit_stair_enabled:
@@ -349,11 +517,189 @@ def evaluate_pool_once(args, state, now=None, dry_run=False, init_log_eof=True, 
     note = ""
     action = "none"
     sync_cursor_flag = bool(args.sync_cursor or args.mode == "pool")
-
     last_ts = work_state.get("last_switch_ts") or 0
     last_sw = work_state.get("last_switch") or {}
+    in_sync_cli = (
+        bool(cli_email)
+        and bool(desktop_email)
+        and cli_email.strip().lower() == desktop_email.strip().lower()
+    )
+    state_dirty = False
+    saved_in_eval = False
+    gui_switch_handled = False
+    pin_hold_handled = False
+    pin_unlocked_now = False
 
-    if error_hits:
+    if (not cli_only) and desktop_acct is not None and desktop_email and (not schema_drift):
+        prev_observed = (work_state.get("last_observed_desktop_email") or "").strip()
+        cur_desktop = desktop_email.strip()
+        if not prev_observed:
+            work_state["last_observed_desktop_email"] = cur_desktop
+            state_dirty = True
+        elif cur_desktop.lower() != prev_observed.lower() and not dry_run:
+            pin_ttl = _resolve_pin_ttl(args)
+            work_state["last_observed_desktop_email"] = cur_desktop
+            work_state["manual_pin"] = {
+                "email": cur_desktop,
+                "pinned_at": int(now),
+                "expires_at": int(now) + pin_ttl,
+                "ttl_seconds": pin_ttl,
+                "source": "gui",
+            }
+            work_state.pop("pending_switch", None)
+            log("MANUAL_PIN_SET email=%s source=gui ttl=%ds (from=%s)" % (cur_desktop, pin_ttl, prev_observed))
+            ok_cli, res_cli = _safe_sync_cli_only(
+                desktop_acct,
+                cli_email,
+                no_reload=args.no_reload,
+                sync_cursor_flag=sync_cursor_flag,
+                force=True,
+            )
+            advance_log_cursors_to_eof(work_state, cli_only=cli_only, extra_logs=extra_logs)
+            if ok_cli:
+                decision = "sync_cli_to_desktop"
+                action = "cli_synced"
+                target_acct = desktop_acct
+                note = "检测到 GUI 手动切号至 %s，已强制同步 CLI/Hub 并锁定 Manual Pin (%ds)" % (cur_desktop, pin_ttl)
+                log(
+                    "CLI_SYNC_TO_DESKTOP %s -> %s (hub_reload=%s, manual_pin=yes)"
+                    % (cli_email, cur_desktop, "yes" if res_cli.get("hub_reload") else "no")
+                )
+            else:
+                decision = "switch_failed"
+                action = "error"
+                note = res_cli.get("error") or "GUI 手动切号后 CLI 凭据同步失败"
+            save_state(work_state)
+            saved_in_eval = True
+            gui_switch_handled = True
+
+    if (not gui_switch_handled) and isinstance(work_state.get("manual_pin"), dict):
+        pin_info = work_state["manual_pin"]
+        pin_email = (pin_info.get("email") or "").strip().lower()
+        active_low = (active_email or "").strip().lower()
+        if (
+            (not pin_email)
+            or (active_low and active_low != pin_email)
+            or ((not schema_drift) and (active_acct is None or not usable(active_acct)))
+        ):
+            work_state.pop("manual_pin", None)
+            state_dirty = True
+            if not dry_run and pin_email:
+                log("MANUAL_PIN_CLEARED email=%s reason=account_mismatch_or_unusable" % pin_email)
+        elif active_low == pin_email:
+            if _is_pin_expired(pin_info, now):
+                work_state.pop("manual_pin", None)
+                state_dirty = True
+                pin_unlocked_now = True
+                if not dry_run:
+                    log("MANUAL_PIN_EXPIRED email=%s" % active_email)
+            elif _is_claude_realtime_exhausted(score_acct, now):
+                work_state.pop("manual_pin", None)
+                state_dirty = True
+                pin_unlocked_now = True
+                if not dry_run:
+                    log("MANUAL_PIN_CLEARED email=%s reason=claude_quota_exhausted" % active_email)
+            else:
+                claude_unlock_q = None
+                for h in error_hits:
+                    h_aff = (
+                        cli_email
+                        if cli_only
+                        else (desktop_email if h.get("source") == "desktop" else (cli_email or desktop_email))
+                    )
+                    h_acct = by_email.get((h_aff or "").lower())
+                    h_score = (
+                        quota_score(h_acct, now=now, group=args.group, threshold=score_threshold)
+                        if h_acct
+                        else _empty_score()
+                    )
+                    is_claude, q_secs = _hit_is_claude_for_pin(
+                        work_state,
+                        h,
+                        h_acct,
+                        h_aff,
+                        h_score,
+                        args,
+                        now,
+                        stair_enabled,
+                        pool_tier_floor,
+                        score_threshold,
+                        stairs,
+                        burn_through_s,
+                        pin_email,
+                        pin_info.get("pinned_at"),
+                    )
+                    if is_claude:
+                        claude_unlock_q = q_secs
+                        break
+                if claude_unlock_q is not None:
+                    if not dry_run:
+                        set_account_cooldown(
+                            work_state,
+                            active_email,
+                            now + claude_unlock_q,
+                            "quota_error_429",
+                            now=now,
+                            group="claude",
+                        )
+                        log("MANUAL_PIN_CLEARED email=%s reason=claude_429" % active_email)
+                    work_state.pop("manual_pin", None)
+                    state_dirty = True
+                    pin_unlocked_now = True
+                    error_hits = []
+                else:
+                    pin_hold_handled = True
+                    if (not cli_only) and desktop_acct is not None and not in_sync_cli:
+                        decision = "sync_cli_to_desktop"
+                        target_acct = desktop_acct
+                        note = "Manual Pin 锁定中 (%s)，对齐 CLI 凭据" % active_email
+                        if not dry_run:
+                            work_state.pop("pending_switch", None)
+                            ok_cli, res_cli = _safe_sync_cli_only(
+                                desktop_acct,
+                                cli_email,
+                                no_reload=args.no_reload,
+                                sync_cursor_flag=sync_cursor_flag,
+                                force=args.force,
+                            )
+                            if ok_cli:
+                                action = "cli_synced"
+                                log("CLI_SYNC_TO_DESKTOP %s -> %s (manual_pin=yes)" % (cli_email, desktop_email))
+                            else:
+                                decision = "switch_failed"
+                                action = "error"
+                                note = res_cli.get("error") or "CLI 凭据同步失败"
+                            save_state(work_state)
+                            saved_in_eval = True
+                    else:
+                        decision = "manual_pin_hold"
+                        target_acct = active_acct
+                        mp_st = _format_manual_pin_status(work_state.get("manual_pin"), now=now)
+                        note = "Manual Pin 锁定中 (%s, 剩余 %ds)" % (active_email, mp_st["remaining_seconds"])
+                        if not dry_run:
+                            work_state.pop("pending_switch", None)
+                            if args.force and active_acct is not None:
+                                ok_cli, res_cli = _safe_sync_cli_only(
+                                    active_acct,
+                                    cli_email,
+                                    no_reload=args.no_reload,
+                                    sync_cursor_flag=sync_cursor_flag,
+                                    force=True,
+                                )
+                                if ok_cli:
+                                    action = "forced"
+                                else:
+                                    decision = "switch_failed"
+                                    action = "error"
+                                    note = res_cli.get("error") or "CLI 强制同步失败"
+                            elif cli_only and sync_cursor_flag and active_acct is not None:
+                                sync_cursor(active_acct)
+                            save_state(work_state)
+                            saved_in_eval = True
+
+    if gui_switch_handled or pin_hold_handled:
+        pass
+    elif error_hits:
         if cli_only:
             hit = error_hits[-1]
             affected = cli_email
@@ -364,28 +710,8 @@ def evaluate_pool_once(args, state, now=None, dry_run=False, init_log_eof=True, 
         aff_acct = by_email.get((affected or "").lower())
         aff_score = quota_score(aff_acct, now=now, group=args.group, threshold=score_threshold) if aff_acct else _empty_score()
 
-        from_last = (last_sw.get("from") or "").lower()
-        to_last = (last_sw.get("to") or "").lower()
-        aff_low = (affected or "").lower()
-        since_last = now - last_ts
-
-        same_as_from = bool(aff_low and aff_low == from_last and since_last < MIN_SWITCH_INTERVAL_ERROR)
-        delayed_from_prev_reset = False
-        if aff_low and aff_low == to_last and since_last < max(MIN_SWITCH_INTERVAL_ERROR, 60) and hit.get("reset_secs"):
-            hit_until = now + int(hit["reset_secs"])
-            prev_untils = account_cooldown_until_set(work_state, from_last, now=now)
-            if any(abs(u - hit_until) <= 120 for u in prev_untils):
-                delayed_from_prev_reset = True
-
-        grace_floor = pool_tier_floor if (stair_enabled and pool_tier_floor is not None) else score_threshold
-        desktop_reload_grace = bool(
-            aff_low
-            and aff_low == to_last
-            and since_last < 10
-            and hit.get("source") == "desktop"
-            and aff_score["known"]
-            and aff_score.get("effective_frac") is not None
-            and aff_score["effective_frac"] > grace_floor
+        same_as_from, delayed_from_prev_reset, desktop_reload_grace = _classify_delayed_prev_hit(
+            work_state, hit, affected, aff_score, now, stair_enabled, pool_tier_floor, score_threshold
         )
 
         if same_as_from or delayed_from_prev_reset or desktop_reload_grace:
@@ -396,6 +722,7 @@ def evaluate_pool_once(args, state, now=None, dry_run=False, init_log_eof=True, 
                 note = "刚切换过的旧账号缓冲日志，忽略重复切换"
             if not dry_run:
                 save_state(work_state)
+                saved_in_eval = True
         else:
             norm_target = normalize_group(args.group)
             if stair_enabled:
@@ -622,7 +949,12 @@ def evaluate_pool_once(args, state, now=None, dry_run=False, init_log_eof=True, 
                 if not dry_run:
                     work_state.pop("pending_switch", None)
                     save_state(work_state)
-            elif (not a_unusable) and (now - last_ts) < MIN_SWITCH_INTERVAL_THRESHOLD:
+            elif (
+                (not a_unusable)
+                and (not pin_unlocked_now)
+                and (last_sw.get("trigger") != "manual_switch_to")
+                and (now - last_ts) < MIN_SWITCH_INTERVAL_THRESHOLD
+            ):
                 decision = "threshold_cooldown"
                 note = "触发阈值但处于 %ds 防抖冷却期" % MIN_SWITCH_INTERVAL_THRESHOLD
                 if not dry_run:
@@ -723,11 +1055,6 @@ def evaluate_pool_once(args, state, now=None, dry_run=False, init_log_eof=True, 
                             if advanced or aligned:
                                 save_state(work_state)
         else:
-            in_sync_cli = (
-                bool(cli_email)
-                and bool(desktop_email)
-                and cli_email.strip().lower() == desktop_email.strip().lower()
-            )
             if (not cli_only) and desktop_acct is not None and not in_sync_cli:
                 decision = "sync_cli_to_desktop"
                 target_acct = desktop_acct
@@ -773,6 +1100,9 @@ def evaluate_pool_once(args, state, now=None, dry_run=False, init_log_eof=True, 
                         sync_cursor(active_acct)
                     save_state(work_state)
 
+    if state_dirty and not dry_run and not saved_in_eval:
+        save_state(work_state)
+
     want_email = target_acct.get("email") if target_acct else None
     if cli_only:
         in_sync = bool(
@@ -796,6 +1126,7 @@ def evaluate_pool_once(args, state, now=None, dry_run=False, init_log_eof=True, 
     }
     cds = work_state.get("account_cooldowns") or {}
     gemini_stages = copy.deepcopy(work_state.get("gemini_stages") or {}) if stair_enabled else {}
+    manual_pin_status = _format_manual_pin_status(work_state.get("manual_pin"), now=now)
     status = {
         "ok": True,
         "mode": args.mode,
@@ -820,6 +1151,7 @@ def evaluate_pool_once(args, state, now=None, dry_run=False, init_log_eof=True, 
         "pool_tier_floor": pool_tier_floor if stair_enabled else None,
         "active_stage": active_stage,
         "gemini_stages": gemini_stages if stair_enabled else None,
+        "manual_pin": manual_pin_status,
         "active_quota": score_summary,
         "desktop_quota": score_summary,
         "cooldowns": cds,
@@ -990,6 +1322,14 @@ def _print_check(status):
             print("  %-28s w5h=%-7s mod=%-7s eff=%-7s%s" % (
                 row.get("email"), row.get("weekly_5h"), row.get("models_min_frac"), row.get("effective_frac"), tag,
             ))
+    mp = status.get("manual_pin") or {}
+    if mp.get("active"):
+        rem_s = mp.get("remaining_seconds") or 0
+        print("Manual Pin     : 锁定中 (%s, 来源=%s, 剩余=%s)" % (
+            mp.get("email"),
+            mp.get("source") or "?",
+            format_duration_short(rem_s) or ("%ds" % rem_s),
+        ))
     if status.get("warning") == "schema_drift":
         print("⚠ 读不到 accounts.json 当前账号字段，保持凭据不动")
     print("决策           : %s -> %s" % (status.get("decision"), status.get("target_account")))
@@ -1017,7 +1357,9 @@ def _handle_switch_to(args):
             print("ERROR %s" % msg, file=sys.stderr)
         return 3
     extra_logs = getattr(args, "extra_log", None) or []
+    pin_ttl = _resolve_pin_ttl(args)
     with acquire_lock(nonblocking=False):
+        now = time.time()
         state = load_state()
         if args.cli_only:
             from_email, _ = cli_identity()
@@ -1029,7 +1371,7 @@ def _handle_switch_to(args):
             state,
             "manual_switch_to",
             from_email,
-            now=time.time(),
+            now=now,
             cli_only=args.cli_only,
             no_reload=args.no_reload,
             sync_cursor_flag=True,
@@ -1043,12 +1385,52 @@ def _handle_switch_to(args):
             else:
                 print("ERROR 切换失败: %s" % res.get("error"), file=sys.stderr)
             return 4
+        pin_obj = {
+            "email": acct.get("email"),
+            "pinned_at": int(now),
+            "expires_at": int(now) + pin_ttl,
+            "ttl_seconds": pin_ttl,
+            "source": "cli",
+        }
+        state["manual_pin"] = pin_obj
+        save_state(state)
+        log("MANUAL_PIN_SET email=%s source=cli ttl=%ds" % (acct.get("email"), pin_ttl))
         if args.json:
-            print(json.dumps({"ok": True, "switched_to": acct.get("email"), "cli_only": args.cli_only}, ensure_ascii=False))
+            print(json.dumps({
+                "ok": True,
+                "switched_to": acct.get("email"),
+                "cli_only": args.cli_only,
+                "manual_pin": _format_manual_pin_status(pin_obj, now=now),
+            }, ensure_ascii=False))
         elif args.cli_only:
-            print("已切换 CLI 账号至: %s (cli_only=True)" % acct.get("email"))
+            print("已切换 CLI 账号至: %s (cli_only=True, manual_pin=%ds)" % (acct.get("email"), pin_ttl))
         else:
-            print("已切换双端账号至: %s (cli_only=%s)" % (acct.get("email"), args.cli_only))
+            print("已切换双端账号至: %s (cli_only=%s, manual_pin=%ds)" % (acct.get("email"), args.cli_only, pin_ttl))
+        return 0
+
+
+def _handle_unpin(args):
+    with acquire_lock(nonblocking=False):
+        now = time.time()
+        state = load_state()
+        prev_pin = state.pop("manual_pin", None)
+        if prev_pin is not None:
+            save_state(state)
+            prev_email = prev_pin.get("email") if isinstance(prev_pin, dict) else "?"
+            log("MANUAL_PIN_CLEARED email=%s reason=manual_unpin" % (prev_email or "?"))
+        else:
+            prev_email = None
+        if args.json:
+            print(json.dumps({
+                "ok": True,
+                "action": "unpinned" if prev_pin else "not_pinned",
+                "unpinned_email": prev_email,
+                "manual_pin": _format_manual_pin_status(None, now=now),
+            }, ensure_ascii=False))
+        elif prev_pin:
+            print("已解除 Manual Pin 锁定: %s（交回 Gemini 池守护）" % (prev_email or "?"))
+        else:
+            print("当前未处于 Manual Pin 锁定状态")
         return 0
 
 
@@ -1211,6 +1593,7 @@ def _handle_rotate(args):
                 group=cooldown_group,
             )
 
+        state.pop("manual_pin", None)
         ok, res = switch_desktop_and_cli(
             best,
             state,
@@ -1345,7 +1728,9 @@ def run_watch(args):
                         extra_logs=extra_logs,
                     )
                     due_full = (now - last_full_ts) >= args.quota_poll_seconds
-                    need_eval = bool(hits) or flags["wake"] or mtime_changed or bool(state.get("pending_switch")) or due_full
+                    pin_info = state.get("manual_pin")
+                    pin_expired = _is_pin_expired(pin_info, now)
+                    need_eval = bool(hits) or flags["wake"] or mtime_changed or bool(state.get("pending_switch")) or pin_expired or due_full
                     if need_eval:
                         evaluate_pool_once(args, state, now=now, dry_run=False, init_log_eof=True, pre_hits=hits)
                         last_full_ts = now
@@ -1373,7 +1758,15 @@ def build_parser():
     g.add_argument("--watch", action="store_true", help="常驻守护监听 429 日志与额度变化")
     g.add_argument("--switch-to", metavar="EMAIL", help="手动双端切换到指定邮箱账号")
     g.add_argument("--rotate", action="store_true", help="切离当前账号并切换至下一个健康账号")
+    g.add_argument("--unpin", action="store_true", help="解除当前 Manual Pin 手动切号锁定并交回守护")
     g.add_argument("--clear-cooldowns", action="store_true", help="清空单账号隔离冷却记录")
+    ap.add_argument(
+        "--pin-ttl",
+        type=int,
+        default=DEFAULT_MANUAL_PIN_TTL_SECONDS,
+        metavar="SECONDS",
+        help="手动切号 Manual Pin 锁定超时秒数（默认 %d）" % DEFAULT_MANUAL_PIN_TTL_SECONDS,
+    )
     ap.add_argument("--expected-current", default="", metavar="EMAIL", help="--rotate 防双跳：若当前账号已不是该邮箱则返回 already_rotated")
     ap.add_argument("--rotate-reason", choices=["manual", "quota_error"], default="manual", help="--rotate 切号原因（决定默认原号冷却时长）")
     ap.add_argument("--quarantine-seconds", type=int, default=None, help="--rotate 显式指定原号冷却秒数（0 表示不写入冷却）")
@@ -1415,6 +1808,9 @@ def main(argv=None):
             save_state(state)
         print("已清空所有账号隔离冷却记录")
         return 0
+
+    if args.unpin:
+        return _handle_unpin(args)
 
     if args.switch_to:
         return _handle_switch_to(args)

@@ -334,6 +334,8 @@ def switch_desktop_and_cli(
         "ts": int(now),
         "cli_only": bool(cli_only),
     }
+    if not cli_only and want_email:
+        state["last_observed_desktop_email"] = want_email
     state.pop("pending_switch", None)
     save_state(state)
 

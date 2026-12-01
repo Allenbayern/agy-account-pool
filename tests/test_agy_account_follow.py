@@ -1075,6 +1075,7 @@ class TestAgyAccountPool(unittest.TestCase):
         a2_08 = _mk("id-2", "acct2@example.com", 0.08)
         self._write_custom_pool([a1_04, a2_08], desktop_id="id-1")
         switcher.sync_cli_only(a1_04, no_reload=True, sync_cursor_flag=False, force=True)
+        state_c.pop("last_observed_desktop_email", None)
         st_c2 = engine.evaluate_pool_once(args, state_c, now=now + 2000, dry_run=False)
         self.assertEqual(st_c2["decision"], "threshold_idle")
         self.assertEqual(state_c["gemini_stages"]["acct1@example.com"]["stage_idx"], 3)
@@ -1085,6 +1086,7 @@ class TestAgyAccountPool(unittest.TestCase):
         a1_zero = _mk("id-1", "acct1@example.com", 0.0)
         self._write_custom_pool([a1_zero, a2_08], desktop_id="id-1")
         switcher.sync_cli_only(a1_zero, no_reload=True, sync_cursor_flag=False, force=True)
+        state_c.pop("last_observed_desktop_email", None)
         st_c3 = engine.evaluate_pool_once(args, state_c, now=now + 3000, dry_run=False)
         self.assertEqual(st_c3["decision"], "threshold_urgent")
         self.assertGreater(quota.quarantine_left(state_c, "acct1@example.com", now=now + 3000, group="gemini"), 3 * 86400)
@@ -1501,6 +1503,306 @@ class TestAgyAccountPool(unittest.TestCase):
         )
         self.assertFalse(rows[0]["below_threshold"])
         self.assertEqual(rows[0]["lock_left_s"], 0)
+
+    def test_36_manual_pin_cold_start_and_daemon_switch_no_false_trigger(self):
+        now = int(time.time())
+        a1 = _acct_payload("id-1", "acct1@example.com", w5h=0.80, weekly=0.80, gem_pct=80, claude_pct=80, now=now)
+        a2 = _acct_payload("id-2", "acct2@example.com", w5h=0.90, weekly=0.90, gem_pct=90, claude_pct=90, now=now)
+        self._write_custom_pool([a1, a2], desktop_id="id-1")
+        switcher.sync_cli_only(a1, no_reload=True, sync_cursor_flag=False, force=True)
+
+        # Cold start: initializes last_observed_desktop_email without triggering manual_pin
+        state = {}
+        st1 = engine.evaluate_pool_once(self._args(), state, now=now, dry_run=False)
+        self.assertEqual(st1["decision"], "pool_keep")
+        self.assertEqual(state.get("last_observed_desktop_email"), "acct1@example.com")
+        self.assertEqual(config.load_state().get("last_observed_desktop_email"), "acct1@example.com")
+        self.assertNotIn("manual_pin", state)
+        self.assertFalse(st1["manual_pin"]["active"])
+
+        # Daemon auto-switch: acct1 drops to 0% -> daemon switches to acct2, updates last_observed_desktop_email, NO manual_pin
+        a1_low = _acct_payload("id-1", "acct1@example.com", w5h=0.0, weekly=0.0, gem_pct=0, claude_pct=80, now=now)
+        config.atomic_write_json(os.path.join(self.tools, "accounts", "id-1.json"), a1_low)
+        st2 = engine.evaluate_pool_once(self._args(), state, now=now + 10, dry_run=False)
+        self.assertEqual(st2["decision"], "threshold_urgent")
+        self.assertEqual(st2["target_account"], "acct2@example.com")
+        self.assertEqual(state.get("last_observed_desktop_email"), "acct2@example.com")
+        self.assertEqual(config.load_state().get("last_observed_desktop_email"), "acct2@example.com")
+        self.assertNotIn("manual_pin", state)
+
+        # Next poll on acct2: no false GUI trigger
+        st3 = engine.evaluate_pool_once(self._args(), state, now=now + 15, dry_run=False)
+        self.assertEqual(st3["decision"], "pool_keep")
+        self.assertNotIn("manual_pin", state)
+
+    def test_37_manual_pin_gui_switch_sync_hold_and_overwrite(self):
+        now = int(time.time())
+        a1 = _acct_payload("id-1", "acct1@example.com", w5h=0.80, weekly=0.80, gem_pct=80, claude_pct=80, now=now)
+        a2 = _acct_payload("id-2", "acct2@example.com", w5h=0.90, weekly=0.90, gem_pct=90, claude_pct=90, now=now)
+        a4 = _acct_payload("id-4", "acct4@example.com", w5h=0.0, weekly=0.01, gem_pct=0, claude_pct=60, now=now)
+        self._write_custom_pool([a1, a2, a4], desktop_id="id-1")
+        switcher.sync_cli_only(a1, no_reload=True, sync_cursor_flag=False, force=True)
+
+        state = {}
+        engine.evaluate_pool_once(self._args(), state, now=now, dry_run=False)
+        hub_path = config.get_paths()["HUB_RELOAD"]
+        if os.path.exists(hub_path):
+            os.remove(hub_path)
+
+        # User manually switches in GUI to acct4 (Gemini 0%/1%, Claude 60%) while CLI was still acct1 (or even cached acct4)
+        idx = config.read_json(os.path.join(self.tools, "accounts.json"))
+        idx["current_classic_account_id"] = "id-4"
+        idx["current_account_id"] = "id-4"
+        config.atomic_write_json(os.path.join(self.tools, "accounts.json"), idx)
+        # Put a 300s Gemini quarantine on acct4 too, to prove pin ignores it
+        quota.set_account_cooldown(state, "acct4@example.com", now + 300, "threshold_idle", now=now, group="gemini")
+
+        st_gui = engine.evaluate_pool_once(
+            self._args(stair_thresholds="0.20,0.10,0.05,0.00"),
+            state,
+            now=now + 5,
+            dry_run=False,
+        )
+        self.assertEqual(st_gui["decision"], "sync_cli_to_desktop")
+        self.assertEqual(st_gui["action"], "cli_synced")
+        self.assertEqual(switcher.cli_identity()[0], "acct4@example.com")
+        self.assertTrue(os.path.exists(hub_path))
+        self.assertTrue(st_gui["manual_pin"]["active"])
+        self.assertEqual(st_gui["manual_pin"]["email"], "acct4@example.com")
+        self.assertEqual(st_gui["manual_pin"]["source"], "gui")
+        self.assertFalse(os.path.exists(self.at_calls))
+
+        # Subsequent polls: Gemini 0%, stair floor, 300s quarantine, and Gemini 429 are ALL ignored
+        gem_hits = [{"source": "desktop", "path": self.desktop_log, "line_summary": "gemini-4-hydrogen RESOURCE_EXHAUSTED (code 429)", "reset_secs": 3600, "detected_at": now + 10}]
+        st_hold = engine.evaluate_pool_once(
+            self._args(stair_thresholds="0.20,0.10,0.05,0.00"),
+            state,
+            now=now + 10,
+            dry_run=False,
+            pre_hits=gem_hits,
+        )
+        self.assertEqual(st_hold["decision"], "manual_pin_hold")
+        self.assertEqual(st_hold["action"], "none")
+        self.assertEqual(st_hold["target_account"], "acct4@example.com")
+        self.assertFalse(os.path.exists(self.at_calls))
+
+        # User manually switches GUI again from acct4 -> acct2 (even if CLI identity happened to already be acct2, force=True bumps hub_reload)
+        switcher.sync_cli_only(a2, no_reload=True, sync_cursor_flag=False, force=True)
+        if os.path.exists(hub_path):
+            os.remove(hub_path)
+        idx["current_classic_account_id"] = "id-2"
+        idx["current_account_id"] = "id-2"
+        config.atomic_write_json(os.path.join(self.tools, "accounts.json"), idx)
+        st_gui2 = engine.evaluate_pool_once(self._args(), state, now=now + 100, dry_run=False)
+        self.assertEqual(st_gui2["decision"], "sync_cli_to_desktop")
+        self.assertTrue(os.path.exists(hub_path))
+        self.assertEqual(state["manual_pin"]["email"], "acct2@example.com")
+        self.assertEqual(state["manual_pin"]["pinned_at"], now + 100)
+        self.assertEqual(state["manual_pin"]["expires_at"], now + 100 + 7200)
+
+    def test_38_manual_pin_cli_switch_to_unpin_and_check_readonly(self):
+        now = int(time.time())
+        a1 = _acct_payload("id-1", "acct1@example.com", w5h=0.80, weekly=0.80, gem_pct=80, claude_pct=80, now=now)
+        a4 = _acct_payload("id-4", "acct4@example.com", w5h=0.0, weekly=0.0, gem_pct=0, claude_pct=70, now=now)
+        self._write_custom_pool([a1, a4], desktop_id="id-1")
+        switcher.sync_cli_only(a1, no_reload=True, sync_cursor_flag=False, force=True)
+
+        # --switch-to with custom --pin-ttl
+        buf_sw = io.StringIO()
+        with redirect_stdout(buf_sw):
+            rc = engine.main(["--switch-to", "acct4@example.com", "--pin-ttl", "3600", "--no-notify", "--json"])
+        self.assertEqual(rc, 0)
+        sw_out = json.loads(buf_sw.getvalue().strip())
+        self.assertTrue(sw_out["manual_pin"]["active"])
+        self.assertEqual(sw_out["manual_pin"]["email"], "acct4@example.com")
+        self.assertEqual(sw_out["manual_pin"]["ttl_seconds"], 3600)
+        st_disk = config.load_state()
+        self.assertEqual(st_disk["manual_pin"]["source"], "cli")
+        self.assertEqual(st_disk.get("last_observed_desktop_email"), "acct4@example.com")
+
+        # --check is strictly read-only even when GUI accounts.json changes behind its back, and outputs manual_pin JSON
+        with open(self.state_path, "r", encoding="utf-8") as fh:
+            raw_before = fh.read()
+        hub_path = config.get_paths()["HUB_RELOAD"]
+        if os.path.exists(hub_path):
+            os.remove(hub_path)
+        idx = config.read_json(os.path.join(self.tools, "accounts.json"))
+        idx_orig = dict(idx)
+        idx["current_classic_account_id"] = "id-1"
+        idx["current_account_id"] = "id-1"
+        config.atomic_write_json(os.path.join(self.tools, "accounts.json"), idx)
+        buf_chk = io.StringIO()
+        with redirect_stdout(buf_chk):
+            rc_chk = engine.main(["--check", "--json"])
+        self.assertEqual(rc_chk, 2)  # CLI (acct4) != desktop (acct1) -> not in_sync, no sync triggered
+        chk_out = json.loads(buf_chk.getvalue().strip())
+        self.assertEqual(chk_out["desktop_account"], "acct1@example.com")
+        self.assertEqual(chk_out["cli_account"], "acct4@example.com")
+        self.assertFalse(chk_out["manual_pin"]["active"])
+        with open(self.state_path, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), raw_before)
+        self.assertFalse(os.path.exists(hub_path))
+        self.assertEqual(switcher.cli_identity()[0], "acct4@example.com")
+
+        # Restore accounts.json to id-4 and check steady pinned --check output
+        config.atomic_write_json(os.path.join(self.tools, "accounts.json"), idx_orig)
+        buf_chk2 = io.StringIO()
+        with redirect_stdout(buf_chk2):
+            rc_chk2 = engine.main(["--check", "--json"])
+        self.assertEqual(rc_chk2, 0)
+        chk_out2 = json.loads(buf_chk2.getvalue().strip())
+        self.assertEqual(chk_out2["decision"], "manual_pin_hold")
+        self.assertTrue(chk_out2["manual_pin"]["active"])
+        self.assertEqual(chk_out2["manual_pin"]["email"], "acct4@example.com")
+        self.assertGreater(chk_out2["manual_pin"]["remaining_seconds"], 0)
+        with open(self.state_path, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), raw_before)
+        self.assertFalse(os.path.exists(hub_path))
+
+        # --unpin clears lock, then next evaluate switches away from Gemini 0% acct4 back to healthy acct1
+        buf_unpin = io.StringIO()
+        with redirect_stdout(buf_unpin):
+            rc_up = engine.main(["--unpin", "--json"])
+        self.assertEqual(rc_up, 0)
+        up_out = json.loads(buf_unpin.getvalue().strip())
+        self.assertEqual(up_out["action"], "unpinned")
+        self.assertEqual(up_out["unpinned_email"], "acct4@example.com")
+        self.assertFalse(up_out["manual_pin"]["active"])
+
+        st_after = engine.evaluate_pool_once(self._args(), config.load_state(), now=time.time(), dry_run=False)
+        self.assertEqual(st_after["decision"], "threshold_urgent")
+        self.assertEqual(st_after["target_account"], "acct1@example.com")
+
+    def test_39_manual_pin_unlock_ttl_claude_429_and_claude_zero(self):
+        now = int(time.time())
+        claude_reset_iso = _dt.datetime.fromtimestamp(now + 3 * 86400, tz=_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        a1 = _acct_payload("id-1", "acct1@example.com", w5h=0.80, weekly=0.80, gem_pct=80, claude_pct=80, now=now)
+        a4 = _acct_payload("id-4", "acct4@example.com", w5h=0.0, weekly=0.0, gem_pct=0, claude_pct=50, now=now)
+        a4["quota"]["quota_groups"][1]["buckets"][0]["reset_time"] = claude_reset_iso
+        self._write_custom_pool([a1, a4], desktop_id="id-4")
+        switcher.sync_cli_only(a4, no_reload=True, sync_cursor_flag=False, force=True)
+
+        # 1) Timeout 2h unlock (MANUAL_PIN_EXPIRED) -> flows to Gemini pool and switches to acct1
+        st_exp = {
+            "last_observed_desktop_email": "acct4@example.com",
+            "manual_pin": {
+                "email": "acct4@example.com",
+                "pinned_at": now,
+                "expires_at": now + 7200,
+                "ttl_seconds": 7200,
+                "source": "gui",
+            },
+        }
+        res_hold = engine.evaluate_pool_once(self._args(), st_exp, now=now + 7199, dry_run=False)
+        self.assertEqual(res_hold["decision"], "manual_pin_hold")
+        res_expired = engine.evaluate_pool_once(self._args(), st_exp, now=now + 7200, dry_run=False)
+        self.assertEqual(res_expired["decision"], "threshold_urgent")
+        self.assertEqual(res_expired["target_account"], "acct1@example.com")
+        self.assertNotIn("manual_pin", st_exp)
+
+        # 2) Claude 429 unlock (ignores pre-pin / delayed old-acct 429, unlocks on new Claude 429)
+        self._write_custom_pool([a1, a4], desktop_id="id-4")
+        switcher.sync_cli_only(a4, no_reload=True, sync_cursor_flag=False, force=True)
+        st_429 = {
+            "last_observed_desktop_email": "acct4@example.com",
+            "last_switch_ts": now,
+            "last_switch": {"from": "acct1@example.com", "to": "acct4@example.com", "trigger": "manual_switch_to", "ts": now},
+            "manual_pin": {
+                "email": "acct4@example.com",
+                "pinned_at": now,
+                "expires_at": now + 7200,
+                "ttl_seconds": 7200,
+                "source": "cli",
+            },
+        }
+        # Hit dated before pinned_at -> ignored
+        old_hit = [{"source": "desktop", "path": self.desktop_log, "line_summary": "claude-opus RESOURCE_EXHAUSTED (code 429)", "reset_secs": 3600, "detected_at": now - 5}]
+        res_pre = engine.evaluate_pool_once(self._args(), st_429, now=now + 5, dry_run=False, pre_hits=old_hit)
+        self.assertEqual(res_pre["decision"], "manual_pin_hold")
+        # New Claude 429 during pin -> unlocks, records claude cooldown, flows to Gemini and switches to acct1
+        new_hit = [{"source": "desktop", "path": self.desktop_log, "line_summary": "claude-sonnet RESOURCE_EXHAUSTED (code 429)", "reset_secs": 3 * 86400, "detected_at": now + 20}]
+        res_429 = engine.evaluate_pool_once(self._args(), st_429, now=now + 20, dry_run=False, pre_hits=new_hit)
+        self.assertEqual(res_429["decision"], "threshold_urgent")
+        self.assertEqual(res_429["target_account"], "acct1@example.com")
+        self.assertNotIn("manual_pin", st_429)
+        self.assertGreater(quota.quarantine_left(st_429, "acct4@example.com", now=now + 20, group="claude"), 0)
+
+        # 3) Claude 0% stale -> stays pinned; Claude 0% real-time (non-stale) -> unlocks & switches to acct1
+        a4_stale_zero = _acct_payload("id-4", "acct4@example.com", w5h=0.0, weekly=0.0, gem_pct=0, claude_pct=0, now=now - config.STALE_SECONDS - 600)
+        self._write_custom_pool([a1, a4_stale_zero], desktop_id="id-4")
+        switcher.sync_cli_only(a4_stale_zero, no_reload=True, sync_cursor_flag=False, force=True)
+        st_zero = {
+            "last_observed_desktop_email": "acct4@example.com",
+            "manual_pin": {
+                "email": "acct4@example.com",
+                "pinned_at": now,
+                "expires_at": now + 7200,
+                "ttl_seconds": 7200,
+                "source": "gui",
+            },
+        }
+        res_stale = engine.evaluate_pool_once(self._args(), st_zero, now=now + 10, dry_run=False)
+        self.assertEqual(res_stale["decision"], "manual_pin_hold")
+        self.assertIn("manual_pin", st_zero)
+
+        a4_fresh_zero = _acct_payload("id-4", "acct4@example.com", w5h=0.0, weekly=0.0, gem_pct=0, claude_pct=0, now=now)
+        config.atomic_write_json(os.path.join(self.tools, "accounts", "id-4.json"), a4_fresh_zero)
+        res_fresh = engine.evaluate_pool_once(self._args(), st_zero, now=now + 20, dry_run=False)
+        self.assertEqual(res_fresh["decision"], "threshold_urgent")
+        self.assertEqual(res_fresh["target_account"], "acct1@example.com")
+        self.assertNotIn("manual_pin", st_zero)
+
+    def test_40_manual_pin_claude_429_within_10s_on_gemini_healthy_and_bad_expires_at(self):
+        now = int(time.time())
+        claude_reset_iso = _dt.datetime.fromtimestamp(now + 3 * 86400, tz=_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        a1 = _acct_payload("id-1", "acct1@example.com", w5h=0.80, weekly=0.80, gem_pct=80, claude_pct=80, now=now)
+        a2 = _acct_payload("id-2", "acct2@example.com", w5h=0.80, weekly=0.80, gem_pct=80, claude_pct=50, now=now)
+        a2["quota"]["quota_groups"][1]["buckets"][0]["reset_time"] = claude_reset_iso
+        self._write_custom_pool([a1, a2], desktop_id="id-1")
+        switcher.sync_cli_only(a1, no_reload=True, sync_cursor_flag=False, force=True)
+
+        # P1-1: --switch-to acct2 (Gemini healthy 80%), then <10s later desktop Claude 429 hits
+        with redirect_stdout(io.StringIO()):
+            rc = engine.main(["--switch-to", "acct2@example.com", "--no-notify", "--json"])
+        self.assertEqual(rc, 0)
+        st = config.load_state()
+        pin_ts = st["manual_pin"]["pinned_at"]
+        hits = [{
+            "source": "desktop",
+            "path": self.desktop_log,
+            "line_summary": "claude-sonnet RESOURCE_EXHAUSTED (code 429)",
+            "reset_secs": 3 * 86400,
+            "detected_at": pin_ts + 3,
+        }]
+        res = engine.evaluate_pool_once(
+            self._args(stair_thresholds="0.20,0.10,0.05,0.00"),
+            st,
+            now=pin_ts + 3,
+            dry_run=False,
+            pre_hits=hits,
+        )
+        self.assertEqual(res["decision"], "pool_keep")
+        self.assertEqual(res["action"], "none")
+        self.assertEqual(res["target_account"], "acct2@example.com")
+        self.assertFalse(res["manual_pin"]["active"])
+        self.assertNotIn("manual_pin", st)
+        self.assertGreater(quota.quarantine_left(st, "acct2@example.com", now=pin_ts + 3, group="claude"), 0)
+
+        # P2-2: Malformed expires_at in manual_pin must not crash and is treated as expired
+        bad_state = {
+            "last_observed_desktop_email": "acct2@example.com",
+            "manual_pin": {
+                "email": "acct2@example.com",
+                "pinned_at": now,
+                "expires_at": "corrupted-value",
+                "ttl_seconds": 7200,
+                "source": "gui",
+            },
+        }
+        res_bad = engine.evaluate_pool_once(self._args(), bad_state, now=now + 5, dry_run=False)
+        self.assertEqual(res_bad["decision"], "pool_keep")
+        self.assertFalse(res_bad["manual_pin"]["active"])
+        self.assertNotIn("manual_pin", bad_state)
 
 
 if __name__ == "__main__":
