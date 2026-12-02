@@ -25,6 +25,7 @@ DEFAULT_QUARANTINE_SECONDS = 1800
 MIN_QUARANTINE_SECONDS = 300
 MAX_QUARANTINE_SECONDS = 8 * 86400
 LOG_MAX_BYTES = 2 * 1024 * 1024
+LOG_MAX_BACKUPS = 3
 DEFAULT_MANUAL_PIN_TTL_SECONDS = 7200
 
 DEFAULT_GEMINI_STAIR_THRESHOLDS = (0.20, 0.10, 0.05, 0.00)
@@ -163,18 +164,64 @@ def redact_text(text):
 
 
 def _rotate_log_if_needed(log_path):
-    raw_max = os.environ.get("AGY_LOG_MAX_BYTES")
+    raw_max = os.environ.get("AGY_FOLLOW_LOG_MAX_BYTES") or os.environ.get("AGY_LOG_MAX_BYTES")
     try:
         max_bytes = int(raw_max) if raw_max else LOG_MAX_BYTES
     except ValueError:
         max_bytes = LOG_MAX_BYTES
     if max_bytes <= 0:
         return
+    raw_backups = os.environ.get("AGY_FOLLOW_LOG_BACKUPS") or os.environ.get("AGY_LOG_BACKUPS")
+    try:
+        backups = max(1, min(10, int(raw_backups))) if raw_backups else LOG_MAX_BACKUPS
+    except ValueError:
+        backups = LOG_MAX_BACKUPS
     try:
         if os.path.exists(log_path) and os.path.getsize(log_path) >= max_bytes:
+            for idx in range(backups - 1, 0, -1):
+                src = "%s.%d" % (log_path, idx)
+                dst = "%s.%d" % (log_path, idx + 1)
+                if os.path.exists(src):
+                    os.replace(src, dst)
             os.replace(log_path, log_path + ".1")
     except OSError:
         pass
+
+
+def emit_failure_alert(title, message, no_notify=False):
+    """Emit a cross-platform failure alert (redacted log + optional alert command / macOS notify)."""
+    safe_title = redact_text(title)
+    safe_msg = redact_text(message)
+    log("ALERT [%s] %s" % (safe_title, safe_msg))
+
+    raw_cmd = os.environ.get("AGY_FOLLOW_ALERT_CMD")
+    if not raw_cmd:
+        cfg_cmd = load_user_config().get("alert_command")
+        raw_cmd = cfg_cmd if isinstance(cfg_cmd, str) else ""
+    alert_cmd = raw_cmd.strip() if isinstance(raw_cmd, str) else ""
+    if alert_cmd:
+        import subprocess
+        env = dict(os.environ)
+        env["AGY_ALERT_TITLE"] = safe_title
+        env["AGY_ALERT_MESSAGE"] = safe_msg
+        try:
+            subprocess.run(
+                ["/bin/sh", "-c", alert_cmd],
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+                check=False,
+            )
+        except Exception:
+            pass
+
+    if not no_notify and sys.platform == "darwin" and os.environ.get("AGY_NO_NOTIFY") != "1":
+        try:
+            from .switcher import notify_macos
+            notify_macos(safe_title, safe_msg)
+        except Exception:
+            pass
 
 
 def log(msg):

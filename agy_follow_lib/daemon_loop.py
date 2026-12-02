@@ -1,0 +1,340 @@
+# -*- coding: utf-8 -*-
+"""Watch daemon state machine, self-healing, failure alerting, and CLI entrypoint."""
+
+import argparse
+import errno
+import fcntl
+import json
+import os
+import signal
+import sys
+import time
+import traceback
+
+from .config import (
+    DEFAULT_MANUAL_PIN_TTL_SECONDS,
+    STAIR_BURN_THROUGH_SECONDS,
+    acquire_lock,
+    emit_failure_alert,
+    get_paths,
+    load_state,
+    log,
+    redact_text,
+    save_state,
+)
+from .cooldown_policy import _is_pin_expired
+from .monitor import scan_logs_for_quota_errors
+from .quota import parse_stair_thresholds
+from .quota_probe import (
+    _pool_mtime_signature,
+    _print_check,
+    format_quota_table,
+    format_status_table,
+    probe_model_quota,
+    probe_pool_status,
+)
+from .switch_decision import (
+    _evaluate_legacy,
+    _handle_rotate,
+    _handle_switch_to,
+    _handle_unpin,
+    evaluate_pool_once,
+    run_jit,
+)
+from .switcher import reap_orphan_sidecars
+
+CONSECUTIVE_ERROR_ALERT_THRESHOLD = 3
+
+
+def run_watch(args):
+    paths = get_paths()
+    cli_only = bool(getattr(args, "cli_only", False))
+    no_notify = bool(getattr(args, "no_notify", False))
+    extra_logs = getattr(args, "extra_log", None) or []
+    watch_lock_path = paths["LOCK_PATH"] + ".watch"
+    os.makedirs(os.path.dirname(watch_lock_path), exist_ok=True)
+    wfd = os.open(watch_lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(wfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        os.close(wfd)
+        if exc.errno in (errno.EACCES, errno.EAGAIN):
+            log("WARN 已有 watch 实例在运行，退出当前重复实例")
+            return 0
+        raise
+
+    flags = {"stop": False, "wake": False}
+
+    def _on_stop(_signum, _frame):
+        flags["stop"] = True
+
+    def _on_wake(_signum, _frame):
+        flags["wake"] = True
+
+    signal.signal(signal.SIGTERM, _on_stop)
+    signal.signal(signal.SIGINT, _on_stop)
+    signal.signal(signal.SIGUSR1, _on_wake)
+
+    watch_stairs = parse_stair_thresholds(getattr(args, "stair_thresholds", None), group=args.group)
+    stairs_str = ",".join("%.2f" % x for x in watch_stairs) if watch_stairs else "off"
+    log(
+        "WATCH 启动 (mode=%s, cli_only=%s, threshold=%.2f, stairs=%s, poll=%.1fs, quota_poll=%.1fs, extra_logs=%d)"
+        % (
+            args.mode,
+            cli_only,
+            args.threshold,
+            stairs_str,
+            args.poll_seconds,
+            args.quota_poll_seconds,
+            len(extra_logs),
+        )
+    )
+
+    with acquire_lock(nonblocking=False):
+        st = load_state()
+        scan_logs_for_quota_errors(st, now=time.time(), init_to_eof=True, cli_only=cli_only, extra_logs=extra_logs)
+        evaluate_pool_once(args, st, now=time.time(), dry_run=False, init_log_eof=True, pre_hits=[])
+
+    last_full_ts = time.time()
+    last_sig = _pool_mtime_signature(paths)
+    consecutive_errors = 0
+    alert_sent = False
+
+    try:
+        while not flags["stop"]:
+            slept = 0.0
+            while slept < args.poll_seconds and not flags["stop"] and not flags["wake"]:
+                step = min(0.5, max(0.05, args.poll_seconds - slept))
+                time.sleep(step)
+                slept += step
+            if flags["stop"]:
+                break
+
+            try:
+                now = time.time()
+                cur_sig = _pool_mtime_signature(paths)
+                mtime_changed = cur_sig != last_sig
+                last_sig = cur_sig
+
+                with acquire_lock(nonblocking=False):
+                    state = load_state()
+                    hits = scan_logs_for_quota_errors(
+                        state,
+                        now=now,
+                        init_to_eof=True,
+                        cli_only=cli_only,
+                        extra_logs=extra_logs,
+                    )
+                    due_full = (now - last_full_ts) >= args.quota_poll_seconds
+                    pin_info = state.get("manual_pin")
+                    pin_expired = _is_pin_expired(pin_info, now)
+                    need_eval = (
+                        bool(hits)
+                        or flags["wake"]
+                        or mtime_changed
+                        or bool(state.get("pending_switch"))
+                        or pin_expired
+                        or due_full
+                    )
+                    if need_eval:
+                        evaluate_pool_once(args, state, now=now, dry_run=False, init_log_eof=True, pre_hits=hits)
+                        last_full_ts = now
+                        flags["wake"] = False
+                    else:
+                        save_state(state)
+                if consecutive_errors > 0:
+                    log("WATCH 自愈恢复 (cleared consecutive_errors=%d)" % consecutive_errors)
+                    consecutive_errors = 0
+                    alert_sent = False
+            except Exception as exc:
+                consecutive_errors += 1
+                err_msg = "%s | %s" % (redact_text(exc), redact_text(traceback.format_exc(limit=2)))
+                log("ERROR watch 循环异常 (#%d): %s" % (consecutive_errors, err_msg))
+                if consecutive_errors >= CONSECUTIVE_ERROR_ALERT_THRESHOLD and not alert_sent:
+                    emit_failure_alert(
+                        "agy-account-follow watch failure",
+                        "连续 %d 轮守护循环失败: %s" % (consecutive_errors, redact_text(exc)),
+                        no_notify=no_notify,
+                    )
+                    alert_sent = True
+    finally:
+        try:
+            fcntl.flock(wfd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(wfd)
+        log("WATCH 退出")
+    return 0
+
+
+def _build_status_parser():
+    ap = argparse.ArgumentParser(
+        prog="agy-account-follow status",
+        description="只读查看账号池与当前激活账号状态（绝不修改状态或凭据）",
+    )
+    fmt = ap.add_mutually_exclusive_group()
+    fmt.add_argument("--json", action="store_true", help="输出稳定 JSON 契约 (pool-status-v1)")
+    fmt.add_argument("--table", action="store_true", help="以人类可读表格输出（默认）")
+    ap.add_argument("--group", default="gemini", help="监控额度分组（默认 gemini）")
+    ap.add_argument("--threshold", type=float, default=0.15, help="百分比阈值（默认 0.15）")
+    ap.add_argument("--stair-thresholds", default="0.20,0.10,0.05,0.00", help="阶梯水位（传 off 关闭）")
+    ap.add_argument("--burn-through-seconds", type=int, default=STAIR_BURN_THROUGH_SECONDS)
+    ap.add_argument("--mode", choices=["pool", "follow", "quota", "hybrid"], default="pool")
+    ap.add_argument("--cli-only", action="store_true", help="纯 CLI 主锚点模式")
+    return ap
+
+
+def _build_quota_parser():
+    ap = argparse.ArgumentParser(
+        prog="agy-account-follow quota",
+        description="只读查询指定模型或分组的当前余量与预警状态（绝不修改状态或凭据）",
+    )
+    ap.add_argument("--model", required=True, help="模型名，如 gemini-4-hydrogen / gemini-4-neon / claude-sonnet")
+    fmt = ap.add_mutually_exclusive_group()
+    fmt.add_argument("--json", action="store_true", help="输出稳定 JSON 契约 (pool-quota-v1)")
+    fmt.add_argument("--table", action="store_true", help="以人类可读摘要输出")
+    ap.add_argument("--threshold", type=float, default=0.15, help="百分比阈值（默认 0.15）")
+    ap.add_argument("--stair-thresholds", default="0.20,0.10,0.05,0.00", help="阶梯水位（传 off 关闭）")
+    ap.add_argument("--burn-through-seconds", type=int, default=STAIR_BURN_THROUGH_SECONDS)
+    ap.add_argument("--cli-only", action="store_true", help="纯 CLI 主锚点模式")
+    return ap
+
+
+def build_parser():
+    ap = argparse.ArgumentParser(
+        description="Antigravity 客户端 + CLI 统一账号池自动切换守护（只读子命令: status / quota）",
+    )
+    g = ap.add_mutually_exclusive_group()
+    g.add_argument("--check", action="store_true", help="只读检查当前双端状态与额度池")
+    g.add_argument("--apply", action="store_true", help="执行一次检查并在需要时切换/同步")
+    g.add_argument("--force", action="store_true", help="强制重写 CLI 凭据文件")
+    g.add_argument("--watch", action="store_true", help="常驻守护监听 429 日志与额度变化")
+    g.add_argument("--switch-to", metavar="EMAIL", help="手动双端切换到指定邮箱账号")
+    g.add_argument("--rotate", action="store_true", help="切离当前账号并切换至下一个健康账号")
+    g.add_argument("--unpin", action="store_true", help="解除当前 Manual Pin 手动切号锁定并交回守护")
+    g.add_argument("--clear-cooldowns", action="store_true", help="清空单账号隔离冷却记录")
+    ap.add_argument(
+        "--pin-ttl",
+        type=int,
+        default=DEFAULT_MANUAL_PIN_TTL_SECONDS,
+        metavar="SECONDS",
+        help="手动切号 Manual Pin 锁定超时秒数（默认 %d）" % DEFAULT_MANUAL_PIN_TTL_SECONDS,
+    )
+    ap.add_argument("--expected-current", default="", metavar="EMAIL", help="--rotate 防双跳：若当前账号已不是该邮箱则返回 already_rotated")
+    ap.add_argument("--rotate-reason", choices=["manual", "quota_error"], default="manual", help="--rotate 切号原因（决定默认原号冷却时长）")
+    ap.add_argument("--quarantine-seconds", type=int, default=None, help="--rotate 显式指定原号冷却秒数（0 表示不写入冷却）")
+    ap.add_argument("--respect-busy", action="store_true", help="--rotate 切号前检查桌面端是否在流式生成")
+    ap.add_argument("--force-desktop", action="store_true", help="--rotate 无视 --respect-busy 强制双端切号")
+    ap.add_argument("--mode", choices=["pool", "follow", "quota", "hybrid"], default="pool")
+    ap.add_argument("--source", choices=["classic", "auto", "agy-binding", "target"], default=None)
+    ap.add_argument("--group", default="gemini", help="监控额度分组（默认 gemini）")
+    ap.add_argument("--threshold", type=float, default=0.15, help="百分比切换阈值（默认 0.15）")
+    ap.add_argument("--stair-thresholds", default="0.20,0.10,0.05,0.00", help="Gemini 阶梯递减水位（逗号分隔降序，传 off 关闭）")
+    ap.add_argument("--burn-through-seconds", type=int, default=STAIR_BURN_THROUGH_SECONDS, help="瓶颈重置临期直烧窗口秒数（默认 7200）")
+    ap.add_argument("--urgent-threshold", type=float, default=0.05, help="紧急无视忙碌阈值（默认 0.05）")
+    ap.add_argument("--poll-seconds", type=float, default=3.0, help="watch 模式日志轮询周期（秒）")
+    ap.add_argument("--quota-poll-seconds", type=float, default=30.0, help="watch 模式全量额度巡检周期（秒）")
+    ap.add_argument("--idle-seconds", type=float, default=60.0, help="判断桌面端生成空闲的静默秒数")
+    ap.add_argument("--idle-max-wait", type=float, default=300.0, help="等待桌面端空闲最长秒数")
+    ap.add_argument("--sync-cursor", action="store_true", help="同步 current_agy_account_id 游标")
+    ap.add_argument("--no-reload", action="store_true", help="不触发 hub 重载标记")
+    ap.add_argument("--no-notify", action="store_true", help="关闭桌面系统通知（Linux 纯 CLI 模式建议开启）")
+    ap.add_argument("--cli-only", action="store_true", help="纯 CLI 主锚点模式（Linux/无桌面环境用：以 cli_identity() 为主锚点，跳过 antigravity-tools）")
+    ap.add_argument("--extra-log", action="append", default=[], metavar="PATH_OR_GLOB", help="额外监听的 429 日志文件或通配路径（如 dsh/gemini CLI 日志），可重复指定")
+    ap.add_argument("--jit", action="store_true", help="快速 JIT 路径：非阻塞对齐 CLI 凭据")
+    ap.add_argument("--json", action="store_true", help="以 JSON 输出结果")
+    return ap
+
+
+def main(argv=None):
+    argv_list = list(sys.argv[1:] if argv is None else argv)
+    if argv_list and argv_list[0] == "status":
+        s_args = _build_status_parser().parse_args(argv_list[1:])
+        payload = probe_pool_status(s_args)
+        if s_args.json:
+            print(json.dumps(payload, ensure_ascii=False))
+        else:
+            print(format_status_table(payload))
+        return 0
+
+    if argv_list and argv_list[0] == "quota":
+        q_args = _build_quota_parser().parse_args(argv_list[1:])
+        payload = probe_model_quota(q_args.model, q_args)
+        if q_args.json:
+            print(json.dumps(payload, ensure_ascii=False))
+        else:
+            print(format_quota_table(payload))
+        return 0
+
+    ap = build_parser()
+    args = ap.parse_args(argv_list)
+
+    if args.jit:
+        return run_jit(args)
+
+    if args.clear_cooldowns:
+        with acquire_lock(nonblocking=False):
+            state = load_state()
+            state["account_cooldowns"] = {}
+            state.pop("pending_switch", None)
+            save_state(state)
+        print("已清空所有账号隔离冷却记录")
+        return 0
+
+    if args.unpin:
+        return _handle_unpin(args)
+
+    if args.switch_to:
+        return _handle_switch_to(args)
+
+    if args.rotate:
+        return _handle_rotate(args)
+
+    if args.watch:
+        return run_watch(args)
+
+    dry_run = args.check or not (args.apply or args.force)
+    if args.mode != "pool":
+        now = time.time()
+        if dry_run:
+            status, rc = _evaluate_legacy(args, load_state(), now, dry_run=True)
+        else:
+            with acquire_lock(nonblocking=False):
+                reap_orphan_sidecars()
+                status, rc = _evaluate_legacy(args, load_state(), now, dry_run=False)
+                if status.get("ok"):
+                    rc = 0
+        if not status.get("ok"):
+            log("ABORT 找不到可用账号：%s" % status.get("reason"))
+            if args.json:
+                print(json.dumps(status, ensure_ascii=False))
+            return rc
+        if args.json:
+            print(json.dumps(status, ensure_ascii=False))
+        elif dry_run:
+            _print_check(status)
+        return rc
+
+    if dry_run:
+        status = evaluate_pool_once(args, load_state(), now=time.time(), dry_run=True, init_log_eof=True)
+        if args.json:
+            print(json.dumps(status, ensure_ascii=False))
+        else:
+            _print_check(status)
+        return 0 if status.get("in_sync") else 2
+
+    with acquire_lock(nonblocking=False):
+        reap_orphan_sidecars()
+        state = load_state()
+        status = evaluate_pool_once(args, state, now=time.time(), dry_run=False, init_log_eof=True)
+    if args.json:
+        print(json.dumps(status, ensure_ascii=False))
+    return 0 if status.get("action") != "error" else 4
+
+
+__all__ = [
+    "CONSECUTIVE_ERROR_ALERT_THRESHOLD",
+    "build_parser",
+    "main",
+    "run_watch",
+]

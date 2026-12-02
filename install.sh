@@ -9,6 +9,9 @@ POLL_SECONDS="3"
 QUOTA_POLL_SECONDS="30"
 IDLE_SECONDS="60"
 IDLE_MAX_WAIT="300"
+LOG_MAX_BYTES="2097152"
+LOG_BACKUPS="3"
+ALERT_CMD=""
 BIN_DIR="$HOME/.local/bin"
 NO_SERVICE=0
 NO_HOOK=0
@@ -29,6 +32,9 @@ while [[ $# -gt 0 ]]; do
     --quota-poll-seconds) QUOTA_POLL_SECONDS="$2"; shift 2 ;;
     --idle-seconds) IDLE_SECONDS="$2"; shift 2 ;;
     --idle-max-wait) IDLE_MAX_WAIT="$2"; shift 2 ;;
+    --log-max-bytes) LOG_MAX_BYTES="$2"; shift 2 ;;
+    --log-backups) LOG_BACKUPS="$2"; shift 2 ;;
+    --alert-cmd) ALERT_CMD="$2"; shift 2 ;;
     --bin-dir) BIN_DIR="$2"; shift 2 ;;
     --cli-only) CLI_ONLY=1; shift ;;
     --no-notify) NO_NOTIFY=1; shift ;;
@@ -44,6 +50,9 @@ Usage: ./install.sh [options]
   --quota-poll-seconds <sec>  Full quota evaluation interval (default: 30)
   --idle-seconds <sec>        Quiet window before mild threshold switch (default: 60)
   --idle-max-wait <sec>       Max defer time while desktop is streaming (default: 300)
+  --log-max-bytes <bytes>     Rotate log file when size reaches bytes (default: 2097152)
+  --log-backups <count>       Number of rotated log backups to keep (default: 3)
+  --alert-cmd <shell_cmd>     Optional failure alert command (receives AGY_ALERT_TITLE/MESSAGE)
   --bin-dir <dir>             Target symlink bin directory (default: ~/.local/bin)
   --cli-only                  Run in pure CLI anchor mode (default on Linux)
   --no-notify                 Disable desktop notifications (default on Linux)
@@ -106,11 +115,17 @@ if [[ "$OS_NAME" == "Darwin" ]]; then
     PLIST_DST="$HOME/Library/LaunchAgents/com.agy.account-follow.plist"
     mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
     "$PYTHON3" - "$REPO_DIR/templates/com.agy.account-follow.plist.tmpl" "$PLIST_DST" \
-      "$HOME" "$PYTHON3" "$BIN_DIR" "$THRESHOLD" "$GROUP" "$POLL_SECONDS" "$QUOTA_POLL_SECONDS" "$IDLE_SECONDS" "$IDLE_MAX_WAIT" <<'PY'
+      "$HOME" "$PYTHON3" "$BIN_DIR" "$THRESHOLD" "$GROUP" "$POLL_SECONDS" "$QUOTA_POLL_SECONDS" "$IDLE_SECONDS" "$IDLE_MAX_WAIT" "$LOG_MAX_BYTES" "$LOG_BACKUPS" "$ALERT_CMD" <<'PY'
+import html
 import sys
-tmpl_path, out_path, home, py3, bindir, thresh, grp, poll, qpoll, idle, maxw = sys.argv[1:]
+tmpl_path, out_path, home, py3, bindir, thresh, grp, poll, qpoll, idle, maxw, log_max, log_bak, alert_cmd = sys.argv[1:]
 with open(tmpl_path, "r", encoding="utf-8") as fh:
     txt = fh.read()
+alert_entry = (
+    "\n\t\t<key>AGY_FOLLOW_ALERT_CMD</key>\n\t\t<string>%s</string>" % html.escape(alert_cmd)
+    if alert_cmd.strip()
+    else ""
+)
 for k, v in (
     ("{{HOME}}", home),
     ("{{PYTHON3}}", py3),
@@ -121,6 +136,9 @@ for k, v in (
     ("{{QUOTA_POLL_SECONDS}}", qpoll),
     ("{{IDLE_SECONDS}}", idle),
     ("{{IDLE_MAX_WAIT}}", maxw),
+    ("{{LOG_MAX_BYTES}}", log_max),
+    ("{{LOG_BACKUPS}}", log_bak),
+    ("{{ALERT_CMD_PLIST_ENTRY}}", alert_entry),
 ):
     txt = txt.replace(k, v)
 with open(out_path, "w", encoding="utf-8") as fh:
@@ -159,20 +177,22 @@ else
     UNIT_DST="$UNIT_DIR/agy-account-follow.service"
     mkdir -p "$UNIT_DIR" "$STATE_DIR"
     "$PYTHON3" - "$REPO_DIR/templates/agy-account-follow.service.tmpl" "$UNIT_DST" \
-      "$HOME" "$PYTHON3" "$BIN_DIR" "$CLI_ONLY" "$NO_NOTIFY" "$THRESHOLD" "$GROUP" "$POLL_SECONDS" "$QUOTA_POLL_SECONDS" "${EXTRA_LOGS[@]}" <<'PY'
+      "$HOME" "$PYTHON3" "$BIN_DIR" "$CLI_ONLY" "$NO_NOTIFY" "$THRESHOLD" "$GROUP" "$POLL_SECONDS" "$QUOTA_POLL_SECONDS" "$LOG_MAX_BYTES" "$LOG_BACKUPS" "$ALERT_CMD" "${EXTRA_LOGS[@]}" <<'PY'
 import re
 import sys
 
-tmpl_path, out_path, home, py3, bindir, cli_only, no_notify, thresh, grp, poll, qpoll, *extra_logs = sys.argv[1:]
+tmpl_path, out_path, home, py3, bindir, cli_only, no_notify, thresh, grp, poll, qpoll, log_max, log_bak, alert_cmd, *extra_logs = sys.argv[1:]
 with open(tmpl_path, "r", encoding="utf-8") as fh:
     txt = fh.read()
 
 def _sd_quote(val):
-    if re.fullmatch(r"[A-Za-z0-9_./*?~-]+", val):
-        return val
-    return '"' + val.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    clean = str(val).replace("\r", " ").replace("\n", " ").replace("%", "%%")
+    if re.fullmatch(r"[A-Za-z0-9_./*?~-]+", clean):
+        return clean
+    return '"' + clean.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 extra_args = "".join(" --extra-log " + _sd_quote(p) for p in extra_logs if p.strip())
+alert_line = ("\nEnvironment=AGY_FOLLOW_ALERT_CMD=" + _sd_quote(alert_cmd)) if alert_cmd.strip() else ""
 replacements = (
     ("{{HOME}}", home),
     ("{{PYTHON3}}", py3),
@@ -183,6 +203,9 @@ replacements = (
     ("{{GROUP}}", grp),
     ("{{POLL_SECONDS}}", poll),
     ("{{QUOTA_POLL_SECONDS}}", qpoll),
+    ("{{LOG_MAX_BYTES}}", log_max),
+    ("{{LOG_BACKUPS}}", log_bak),
+    ("{{ALERT_CMD_SYSTEMD_LINE}}", alert_line),
     ("{{EXTRA_LOG_ARGS}}", extra_args),
 )
 for k, v in replacements:
