@@ -35,6 +35,8 @@ agy_follow_sync() {{
 """.format(begin=MARK_BEGIN, end=MARK_END)
 
 CALL_LINE = "agy_follow_sync"
+HUB_CASE_OLD = '*" --hub "*)'
+HUB_CASE_NEW = '*" --hub "*|*" remote-control serve "*)'
 
 
 def _target_wrappers():
@@ -89,12 +91,17 @@ def _has_call_inside_swap_if(text):
     return False
 
 
+def _has_hub_case_without_remote_control(text):
+    return HUB_CASE_OLD in text and HUB_CASE_NEW not in text
+
+
 def is_hook_current(text):
     blk = extract_block(text)
     return (
         blk is not None
         and blk.strip() == HOOK_BLOCK.strip()
         and not _has_call_inside_swap_if(text)
+        and not _has_hub_case_without_remote_control(text)
     )
 
 
@@ -112,6 +119,8 @@ def _strip_hook(text):
             continue
         if line.strip() == "agy_follow_sync || true":
             continue
+        if HUB_CASE_NEW in line:
+            line = line.replace(HUB_CASE_NEW, HUB_CASE_OLD)
         out.append(line)
     return "\n".join(out) + ("\n" if text.endswith("\n") else "")
 
@@ -130,6 +139,8 @@ def _inject_hook(clean_text):
     out = []
     pending_fi_indent = None
     for line in lines:
+        if HUB_CASE_OLD in line and HUB_CASE_NEW not in line:
+            line = line.replace(HUB_CASE_OLD, HUB_CASE_NEW)
         out.append(line)
         if "--sync-session" in line and "swap_command" in line:
             pending_fi_indent = True

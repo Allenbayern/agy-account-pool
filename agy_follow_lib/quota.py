@@ -656,8 +656,12 @@ def infer_429_group(acct, target_group, hit_reset_secs, now, threshold=0.15, tol
     """Infer which quota group a generic 429 error belongs to using line keywords or reset-time matching."""
     norm_target = normalize_group(target_group)
     if norm_target != "all" and line_summary:
-        if _CLAUDE_LINE_RE.search(line_summary) and not _GEMINI_LINE_RE.search(line_summary):
+        has_claude = bool(_CLAUDE_LINE_RE.search(line_summary))
+        has_gemini = bool(_GEMINI_LINE_RE.search(line_summary))
+        if has_claude and not has_gemini:
             return "claude", "line_keyword_claude"
+        if has_gemini and not has_claude:
+            return "gemini", "line_keyword_gemini"
     if not acct or not hit_reset_secs or hit_reset_secs <= 0 or norm_target == "all":
         return norm_target, "default"
     hit_reset_ts = float(now) + float(hit_reset_secs)
@@ -674,6 +678,7 @@ def infer_429_group(acct, target_group, hit_reset_secs, now, threshold=0.15, tol
     if target_alive:
         quota = acct.get("quota") or {}
         other_cutoff = max(0.05, 0.15 if threshold is None else float(threshold))
+        other_groups = []
         seen = set()
         for g in (quota.get("quota_groups") or []):
             if not isinstance(g, dict):
@@ -682,9 +687,18 @@ def infer_429_group(acct, target_group, hit_reset_secs, now, threshold=0.15, tol
             if other_g not in ("gemini", "claude") or other_g == norm_target or other_g in seen:
                 continue
             seen.add(other_g)
+            other_groups.append(other_g)
             _other_score, other_resets = _group_low_reset_times(acct, other_g, now, threshold=other_cutoff)
             if any(abs(rts - hit_reset_ts) <= tolerance_s for rts in other_resets):
                 return other_g, "other_group_reset_match"
+        # Snapshot lags up to ~5m behind a live 429: if target_group has no bucket
+        # matching hit_reset_ts at any fraction, check other groups' future reset_time.
+        _, target_any_resets = _group_low_reset_times(acct, norm_target, now, threshold=1.0)
+        if not any(abs(rts - hit_reset_ts) <= tolerance_s for rts in target_any_resets):
+            for other_g in other_groups:
+                _, other_any_resets = _group_low_reset_times(acct, other_g, now, threshold=1.0)
+                if any(rts > now and abs(rts - hit_reset_ts) <= tolerance_s for rts in other_any_resets):
+                    return other_g, "other_group_any_reset_match"
     return norm_target, "default"
 
 

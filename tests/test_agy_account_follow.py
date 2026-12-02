@@ -101,6 +101,7 @@ class TestAgyAccountPool(unittest.TestCase):
             "AGY_STATE_PATH": self.state_path,
             "AGY_FOLLOW_CONFIG": self.cfg_path,
             "AGY_NO_NOTIFY": "1",
+            "AGY_NO_RELOAD_SIGNAL": "1",
             "AGY_ASSUME_DESKTOP_RUNNING": "1",
             "AGY_FOLLOW_QUIET": "1",
         })
@@ -1803,6 +1804,114 @@ class TestAgyAccountPool(unittest.TestCase):
         self.assertEqual(res_bad["decision"], "pool_keep")
         self.assertFalse(res_bad["manual_pin"]["active"])
         self.assertNotIn("manual_pin", bad_state)
+
+    def test_41_infer_429_other_group_any_reset_match_prevents_gemini_misattribution(self):
+        now = int(time.time())
+        gem_reset_iso = _dt.datetime.fromtimestamp(now + 5 * 86400, tz=_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        claude_reset_iso = _dt.datetime.fromtimestamp(now + 2 * 86400, tz=_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        # Snapshot hasn't refreshed Claude below cutoff yet (still shows 60%), Gemini healthy (80%)
+        a1 = _acct_payload("id-1", "acct1@example.com", w5h=0.80, weekly=0.80, gem_pct=80, claude_pct=60, now=now)
+        a1["quota"]["quota_groups"][0]["buckets"][0]["reset_time"] = gem_reset_iso
+        a1["quota"]["quota_groups"][0]["buckets"][1]["reset_time"] = gem_reset_iso
+        a1["quota"]["quota_groups"][1]["buckets"][0]["reset_time"] = claude_reset_iso
+        a2 = _acct_payload("id-2", "acct2@example.com", w5h=0.90, weekly=0.90, gem_pct=90, claude_pct=90, now=now)
+        self._write_custom_pool([a1, a2], desktop_id="id-1")
+        switcher.sync_cli_only(a1, no_reload=True, sync_cursor_flag=False, force=True)
+
+        # Keyword-less 429 whose reset_secs matches Claude's reset_time -> isolated as claude, no Gemini lock, no switch
+        inferred_g, match_reason = quota.infer_429_group(
+            a1, "gemini", 2 * 86400, now, threshold=0.20, line_summary="RESOURCE_EXHAUSTED (code 429): Resets in 2d"
+        )
+        self.assertEqual(inferred_g, "claude")
+        self.assertEqual(match_reason, "other_group_any_reset_match")
+
+        st = {}
+        hits = [{"source": "desktop", "path": self.desktop_log, "line_summary": "RESOURCE_EXHAUSTED (code 429)", "reset_secs": 2 * 86400, "detected_at": now}]
+        res = engine.evaluate_pool_once(self._args(threshold=0.20, group="gemini"), st, now=now, dry_run=False, pre_hits=hits)
+        self.assertEqual(res["decision"], "cross_group_429_isolated")
+        self.assertEqual(res["action"], "none")
+        self.assertEqual(quota.quarantine_left(st, "acct1@example.com", now=now, group="gemini"), 0)
+        self.assertGreater(quota.quarantine_left(st, "acct1@example.com", now=now, group="claude"), 86400)
+
+        # Explicit Gemini keyword must short-circuit to gemini even if Claude reset_time matches
+        inferred_g_kw, match_reason_kw = quota.infer_429_group(
+            a1, "gemini", 2 * 86400, now, threshold=0.20, line_summary="gemini-4-hydrogen RESOURCE_EXHAUSTED (code 429)"
+        )
+        self.assertEqual(inferred_g_kw, "gemini")
+        self.assertEqual(match_reason_kw, "line_keyword_gemini")
+
+        # If Gemini's own bucket reset_time also matches hit_reset_ts (even at 80%), do NOT misattribute to claude
+        a1["quota"]["quota_groups"][0]["buckets"][0]["reset_time"] = claude_reset_iso
+        inferred_g2, match_reason2 = quota.infer_429_group(
+            a1, "gemini", 2 * 86400, now, threshold=0.20, line_summary="RESOURCE_EXHAUSTED (code 429)"
+        )
+        self.assertEqual(inferred_g2, "gemini")
+        self.assertEqual(match_reason2, "default")
+
+    def test_42_signal_remote_control_reload_and_wrapper_hook_remote_control_case(self):
+        import importlib.machinery
+        import importlib.util
+        import signal as _sig
+
+        # 1) signal_remote_control_reload targets real agy / .agy.real adjacent `remote-control serve`, ignores sh wrapper & non-adjacent args
+        fake_ps = "\n".join([
+            "101 /bin/sh /Users/test/.local/bin/agy remote-control serve",
+            "102 /Users/test/.local/libexec/agy remote-control serve",
+            "103 /Users/test/.gemini/bin/.agy.real remote-control serve --port 9999",
+            "104 /Users/test/.local/libexec/agy --hub",
+            "105 /usr/bin/python3 agy remote-control serve",
+            "106 /Users/test/.local/libexec/agy -p remote-control foo serve",
+        ])
+        killed = []
+        orig_check_output = switcher.subprocess.check_output
+        orig_kill = switcher.os.kill
+        os.environ.pop("AGY_NO_RELOAD_SIGNAL", None)
+        try:
+            switcher.subprocess.check_output = lambda *a, **kw: fake_ps
+            switcher.os.kill = lambda pid, sig: killed.append((pid, sig))
+            cnt = switcher.signal_remote_control_reload()
+            self.assertEqual(cnt, 2)
+            self.assertEqual(killed, [(102, _sig.SIGTERM), (103, _sig.SIGTERM)])
+        finally:
+            switcher.subprocess.check_output = orig_check_output
+            switcher.os.kill = orig_kill
+            os.environ["AGY_NO_RELOAD_SIGNAL"] = "1"
+
+        # 2) agy-follow-wrapper-hook extends hub case to remote-control serve and reverts cleanly
+        hook_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "agy-follow-wrapper-hook")
+        loader = importlib.machinery.SourceFileLoader("agy_follow_wrapper_hook_mod", hook_path)
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        hook_mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(hook_mod)
+
+        sample_wrapper = (
+            "#!/bin/sh\n"
+            "case \"${1:-}\" in\n"
+            "  --version) exec real \"$@\" ;;\n"
+            "esac\n"
+            "if [ -x \"$swap_command\" ]; then\n"
+            "  \"$swap_command\" --sync-session\n"
+            "fi\n"
+            "case \" $* \" in\n"
+            "  *\" --hub \"*)\n"
+            "    echo loop\n"
+            "    ;;\n"
+            "esac\n"
+        )
+        injected = hook_mod._inject_hook(sample_wrapper)
+        self.assertIsNotNone(injected)
+        self.assertIn('*" --hub "*|*" remote-control serve "*)', injected)
+        self.assertTrue(hook_mod.is_hook_current(injected))
+
+        # Old hooked wrapper (without remote-control serve) must be flagged non-current
+        old_hooked = injected.replace('*" --hub "*|*" remote-control serve "*)', '*" --hub "*)')
+        self.assertFalse(hook_mod.is_hook_current(old_hooked))
+
+        # Stripping reverts back to original hub case
+        stripped = hook_mod._strip_hook(injected)
+        self.assertIn('*" --hub "*)', stripped)
+        self.assertNotIn("remote-control serve", stripped)
 
 
 if __name__ == "__main__":

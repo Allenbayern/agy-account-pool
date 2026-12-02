@@ -127,12 +127,61 @@ def desired_payloads(acct):
     return payloads
 
 
+def signal_remote_control_reload():
+    """SIGTERM stale `agy remote-control serve` processes so wrapper restarts them on the new account."""
+    if os.environ.get("AGY_NO_RELOAD_SIGNAL") == "1":
+        return 0
+    signaled = 0
+    my_pid = os.getpid()
+    try:
+        ps_bin = shutil.which("ps") or "/bin/ps"
+        out = subprocess.check_output(
+            [ps_bin, "-axo", "pid=,command="],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+        for line in out.splitlines():
+            parts = line.strip().split(None, 1)
+            if len(parts) < 2:
+                continue
+            try:
+                pid = int(parts[0])
+            except ValueError:
+                continue
+            if pid == my_pid:
+                continue
+            cmd = parts[1]
+            # Match the actual agy binary (not the sh wrapper itself) running adjacent `remote-control serve`.
+            tokens = cmd.split()
+            has_rc_serve = any(
+                tokens[i : i + 2] == ["remote-control", "serve"]
+                for i in range(1, len(tokens) - 1)
+            )
+            if (
+                len(tokens) >= 3
+                and os.path.basename(tokens[0]) in ("agy", ".agy.real")
+                and has_rc_serve
+            ):
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                    signaled += 1
+                except (ProcessLookupError, PermissionError, OSError):
+                    pass
+    except Exception:
+        pass
+    if signaled:
+        log("REMOTE_CONTROL_RELOAD signaled=%d" % signaled)
+    return signaled
+
+
 def bump_hub_reload(email):
     hub_reload = get_paths()["HUB_RELOAD"]
     try:
         os.makedirs(os.path.dirname(hub_reload), exist_ok=True)
         with open(hub_reload, "w", encoding="utf-8") as fh:
             fh.write("%s %s\n" % (int(time.time()), email))
+        signal_remote_control_reload()
         return True
     except OSError:
         return False
