@@ -1,8 +1,8 @@
-# agy-account-pool
+# agy-account-pool (v4.0.0)
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-Unified macOS auto-switcher that keeps **Antigravity Desktop (Classic)** and **`agy` CLI** locked onto the same healthy account across your local account pool — triggered by either **live `429` quota errors** or **configurable quota percentage thresholds** without interrupting active generations.
+Unified macOS / Linux auto-switcher (`v4.0.0`) that keeps **Antigravity Desktop (Classic)** and **`agy` CLI** locked onto the same healthy account across your local account pool — triggered by either **live `429` quota errors** or **configurable quota percentage thresholds** without interrupting active generations.
 
 ---
 
@@ -38,8 +38,10 @@ Unified macOS auto-switcher that keeps **Antigravity Desktop (Classic)** and **`
   2. **Dual-layer quota threshold** (default `15%` on `gemini` group): Ignores unrelated Claude/GPT exhaustion, bypasses busy wait if `≤ 5%` or any primary model hits `0%`, otherwise waits for `60s` idle (capped at `300s`).
 - **Authoritative Desktop drift invariant**: If Desktop is healthy and CLI drifted, only syncs CLI credentials and cursor — never restarts Desktop `language_server`.
 - **Fast `--jit` wrapper hook**: Optional `~/.gemini/bin/agy` hook aligns CLI credentials before every `agy` invocation with a non-blocking `flock`.
-- **Automatic log rotation & quiet stderr**: Rotates `~/Library/Logs/agy-account-follow.log` at 2 MB (keeping `.log.1`) and sets `AGY_FOLLOW_QUIET=1` in LaunchAgent so `err.log` captures only uncaught exceptions.
-- **Zero external Python dependencies**: Standard library only (`Python 3.9+` on macOS).
+- **Modular v4 architecture & read-only JSON contracts**: Core logic is split across `quota_probe.py`, `cooldown_policy.py`, `switch_decision.py`, and `daemon_loop.py` (with `engine.py` as a compatibility facade), exposing strictly read-only `status --json` (`pool-status-v1`) and `quota --model <m> --json` (`pool-quota-v1`) subcommands.
+- **Manual Pin TTL lock & rotation**: `--switch-to` holds a configurable Manual Pin TTL (`--pin-ttl`) until expiry or `--unpin`; `--rotate` safely advances to the next healthy account with anti-double-hop checks.
+- **Automatic log rotation, quiet stderr & failure alerts**: Rotates `~/Library/Logs/agy-account-follow.log` at 2 MB (keeping 3 backups `.log.1`–`.log.3` by default), sets `AGY_FOLLOW_QUIET=1` in LaunchAgent, and supports external failure alerts via `AGY_FOLLOW_ALERT_CMD` (`./install.sh --alert-cmd ...` or `alert_command` in `config.json`).
+- **Zero external Python dependencies**: Standard library only (`Python 3.9+` on macOS / Linux).
 
 ## Prerequisites
 
@@ -80,14 +82,20 @@ Environment overrides `AGY_EXCLUDED_ACCOUNTS` and `AGY_ALLOWED_ACCOUNTS` (comma-
 ## Common Commands
 
 ```bash
+# Read-only v4.0.0 JSON contracts (never mutates credentials or state)
+agy-account-follow status --json
+agy-account-follow quota --model gemini-4-hydrogen --json
+
 # Inspect Desktop vs. CLI status and pool quota table
 agy-account-follow --check --mode pool --threshold 0.15
 
 # Inspect Linux pure-CLI status
 agy-account-follow --check --mode pool --cli-only --threshold 0.15
 
-# Manually switch both Desktop and CLI (or --cli-only on Linux)
+# Manually switch (with Manual Pin TTL lock), rotate, or release pin
 agy-account-follow --switch-to acct2@example.com
+agy-account-follow --rotate --respect-busy
+agy-account-follow --unpin
 
 # Clear per-account 429/threshold quarantine timers
 agy-account-follow --clear-cooldowns

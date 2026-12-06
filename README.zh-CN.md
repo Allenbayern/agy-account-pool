@@ -1,8 +1,8 @@
-# agy-account-pool
+# agy-account-pool (v4.0.0)
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-面向 macOS 的 **Antigravity 客户端（Classic）+ `agy` CLI 统一账号池自动切换守护**。同时监听 **429 额度报错** 与 **Gemini 百分比阈值**，自动保持桌面端和 CLI 始终锁定同一健康账号，并在非紧急情况下避让正在生成的对话流。
+面向 macOS / Linux 的 **Antigravity 客户端（Classic）+ `agy` CLI 统一账号池自动切换守护（v4.0.0）**。同时监听 **429 额度报错** 与 **Gemini 百分比阈值**，自动保持桌面端和 CLI 始终锁定同一健康账号，并在非紧急情况下避让正在生成的对话流。
 
 ---
 
@@ -38,8 +38,10 @@
   2. **Gemini 双层百分比阈值（默认 `15%`）**：只盯 Gemini 主组与主模型，不受 Claude/GPT 组耗尽误伤；监听 `gemini` 组时若命中 Claude 429，仅隔离当前账号的 `claude` 组，绝不自动切号；`≤ 5%` 或主模型归 `0%` 立即切，其余情况等客户端空闲 `60s` 再切（最长等 `300s`）。
 - **客户端健康优先原则**：若桌面端账号健康而 CLI 不一致，只同步 CLI 文件与游标，绝不无故重启桌面端 `language_server`。
 - **CLI JIT 钩子（`--jit`）**：可选为 `~/.gemini/bin/agy` 打入轻量钩子，每次调用 `agy` 前非阻塞对齐一次凭据。
-- **日志自动轮转与去重**：`~/Library/Logs/agy-account-follow.log` 达 2 MB 自动轮转为 `.log.1`，LaunchAgent 预设 `AGY_FOLLOW_QUIET=1` 使 `err.log` 仅记录真实未捕获异常。
-- **零第三方 Python 依赖**：仅使用 macOS 自带 `Python 3.9+` 标准库。
+- **v4 模块化架构与只读 JSON 契约**：核心逻辑拆分为 `quota_probe.py`、`cooldown_policy.py`、`switch_decision.py`、`daemon_loop.py`（`engine.py` 保留兼容门面），提供严格只读子命令 `status --json`（`pool-status-v1`）与 `quota --model <m> --json`（`pool-quota-v1`）。
+- **手动切号 Pin TTL 锁与安全轮换**：`--switch-to` 自动加锁 Manual Pin（可通过 `--pin-ttl` 调整或 `--unpin` 解除）；`--rotate` 支持防双跳与忙碌避让切号。
+- **日志自动轮转、静默 stderr 与失败告警**：`~/Library/Logs/agy-account-follow.log` 达 2 MB 自动轮转（默认保留 3 份 `.log.1`–`.log.3`），LaunchAgent 预设 `AGY_FOLLOW_QUIET=1`，并支持通过 `AGY_FOLLOW_ALERT_CMD`（`./install.sh --alert-cmd ...` 或 `config.json` 中 `alert_command`）接入外部失败告警。
+- **零第三方 Python 依赖**：仅使用系统自带 `Python 3.9+` 标准库。
 
 ## 运行前提
 
@@ -80,14 +82,20 @@ macOS 安装完成后，建议在 **Antigravity Tools 设置** 中确认以下 3
 ## 常用运维命令
 
 ```bash
+# v4.0.0 严格只读 JSON 契约（绝不修改状态或凭据）
+agy-account-follow status --json
+agy-account-follow quota --model gemini-4-hydrogen --json
+
 # 查看当前桌面端 / CLI 账号与全池健康度排行
 agy-account-follow --check --mode pool --threshold 0.15
 
 # Linux 纯 CLI 模式查看状态
 agy-account-follow --check --mode pool --cli-only --threshold 0.15
 
-# 手动双端切换到指定账号（Linux 附带 --cli-only）
+# 手动双端切换（带 Manual Pin TTL 锁）、安全轮换或解除锁定
 agy-account-follow --switch-to acct2@example.com
+agy-account-follow --rotate --respect-busy
+agy-account-follow --unpin
 
 # 清空所有单账号隔离冷却计时
 agy-account-follow --clear-cooldowns
