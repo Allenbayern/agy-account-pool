@@ -1,0 +1,31 @@
+{
+  "allowed_accounts": [],
+  "excluded_accounts": [
+    "personal@example.com"
+  ],
+  "group": "gemini",
+  "threshold": 0.15,
+  "stair_thresholds": "0.20,0.10,0.05,0.00",
+  "burn_through_seconds": 7200,
+  "extra_logs": [
+    "~/.dsh/logs/*.log",
+    "~/.gemini/antigravity-cli/log/acp-server-*.log",
+    "~/.gemini/antigravity-acp/log/*.log",
+    "~/.config/orca/agy-sessions/*/log/acp-server-*.log"
+  ],
+  "circuit_breaker": {
+    "l1_window_seconds": 600,
+    "l1_max_switches": 3,
+    "l1_cooldown_seconds": 1800,
+    "l2_window_seconds": 600,
+    "l2_invalid_grant_accounts": 2,
+    "l2_freeze_seconds": 7200
+  },
+  "acp_reload": {
+    "enabled": true,
+    "command": "~/.local/bin/agy-acp-reload",
+    "idle_seconds": 45,
+    "max_idle_kills_per_run": 2
+  },
+  "alert_command": ""
+}

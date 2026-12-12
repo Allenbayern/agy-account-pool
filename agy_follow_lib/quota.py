@@ -1,0 +1,1303 @@
+# -*- coding: utf-8 -*-
+"""Account pool loading, whitelist checks, dual-layer quota scoring, and quarantine."""
+
+import datetime as _dt
+import os
+import re
+import time
+
+from .config import (
+    DEFAULT_QUARANTINE_SECONDS,
+    MIN_QUARANTINE_SECONDS,
+    SAFE_TARGET_FLOOR,
+    STAIR_BURN_THROUGH_SECONDS,
+    STAIR_DEBOUNCE_SECONDS,
+    STAIR_MIN_DELTA,
+    STAIR_RECOVERY_EFF_JUMP,
+    STAIR_RECOVERY_RESET_ADVANCE_SECONDS,
+    STALE_SECONDS,
+    get_paths,
+    is_account_allowed,
+    read_json,
+)
+
+
+def parse_iso_utc(ts_str):
+    if not ts_str or not isinstance(ts_str, str):
+        return None
+    s = ts_str.strip()
+    if not s:
+        return None
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = _dt.datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=_dt.timezone.utc)
+    return dt.timestamp()
+
+
+def list_accounts():
+    accounts_dir = get_paths()["ACCOUNTS_DIR"]
+    out = []
+    try:
+        names = sorted(os.listdir(accounts_dir))
+    except OSError:
+        return out
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        acct = read_json(os.path.join(accounts_dir, name))
+        if isinstance(acct, dict) and acct.get("email"):
+            out.append(acct)
+    return out
+
+
+def usable(acct):
+    if not isinstance(acct, dict):
+        return False
+    if not is_account_allowed(acct.get("email")):
+        return False
+    if acct.get("disabled") or acct.get("banned") or acct.get("validation_blocked"):
+        return False
+    tok = acct.get("token") or {}
+    if not tok.get("access_token") or not tok.get("refresh_token"):
+        return False
+    quota = acct.get("quota") or {}
+    if quota.get("is_forbidden"):
+        return False
+    return True
+
+
+def tools_active_account(source="classic"):
+    """Resolve active account from ~/.antigravity_tools/accounts.json.
+
+    Returns (acct_dict_or_None, reason, meta) where meta['reason_code'] distinguishes
+    schema/index issues from whitelist or disabled account blocks.
+    """
+    paths = get_paths()
+    idx = read_json(paths["ACCOUNTS_INDEX"])
+    if not isinstance(idx, dict):
+        return None, "accounts.json 不可读", {"source": source, "reason_code": "missing_index", "fields": {}}
+
+    target = idx.get("current_target_ide")
+    by_target = {
+        "agy": idx.get("current_agy_account_id"),
+        "ide": idx.get("current_ide_account_id"),
+        "classic": idx.get("current_classic_account_id"),
+    }.get(target)
+    candidates = {
+        "classic": [
+            ("current_classic_account_id", idx.get("current_classic_account_id")),
+            ("current_account_id", idx.get("current_account_id")),
+        ],
+        "auto": [
+            ("current_account_id", idx.get("current_account_id")),
+            ("current_agy_account_id", idx.get("current_agy_account_id")),
+        ],
+        "agy-binding": [("current_agy_account_id", idx.get("current_agy_account_id"))],
+        "target": [
+            ("current_target_ide=%s" % target, by_target),
+            ("current_account_id", idx.get("current_account_id")),
+        ],
+    }.get(source, [])
+
+    meta = {
+        "source": source,
+        "current_target_ide": target,
+        "reason_code": "ok",
+        "raw_email": None,
+        "account_id": None,
+        "fields": {
+            "current_account_id": idx.get("current_account_id"),
+            "current_agy_account_id": idx.get("current_agy_account_id"),
+            "current_ide_account_id": idx.get("current_ide_account_id"),
+            "current_classic_account_id": idx.get("current_classic_account_id"),
+        },
+    }
+
+    aid, used = None, None
+    for name, value in candidates:
+        if value:
+            aid, used = value, name
+            break
+    if not aid:
+        meta["reason_code"] = "missing_field"
+        return None, "accounts.json 里没有可用的当前账号字段（source=%s）" % source, meta
+
+    meta["used_field"] = used
+    meta["account_id"] = aid
+    acct = read_json(os.path.join(paths["ACCOUNTS_DIR"], "%s.json" % aid))
+    if not isinstance(acct, dict):
+        meta["reason_code"] = "missing_account_file"
+        return None, "账号文件缺失: %s.json" % aid, meta
+
+    raw_email = acct.get("email")
+    meta["raw_email"] = raw_email
+    if not is_account_allowed(raw_email):
+        meta["reason_code"] = "whitelist_blocked"
+        return None, "Account %s is excluded or not allowed by policy" % raw_email, meta
+    if acct.get("disabled") or acct.get("banned") or acct.get("validation_blocked"):
+        meta["reason_code"] = "account_disabled"
+        return None, "当前账号 %s 处于 disabled/banned/blocked 状态" % raw_email, meta
+    tok = acct.get("token") or {}
+    if not tok.get("access_token") or not tok.get("refresh_token"):
+        meta["reason_code"] = "missing_tokens"
+        return None, "账号 %s 缺少 access_token/refresh_token" % raw_email, meta
+    return acct, "", meta
+
+
+def normalize_group(group):
+    raw = (group or "").strip().lower()
+    if not raw:
+        return "gemini"
+    if raw == "all":
+        return "all"
+    if "argon" in raw or "orchestrator" in raw:
+        return "argon"
+    if "gemini" in raw:
+        return "gemini"
+    if "claude" in raw or "gpt" in raw:
+        return "claude"
+    return raw
+
+
+def is_free_tier(acct):
+    quota = (acct or {}).get("quota") or {}
+    tier = (acct or {}).get("subscription_tier") or (acct or {}).get("tier") or quota.get("subscription_tier") or ""
+    return str(tier).strip().lower() in ("free", "free_tier", "free-tier")
+
+
+def select_group(quota, prefer="gemini"):
+    groups = [g for g in (quota.get("quota_groups") or []) if isinstance(g, dict)]
+    if not groups:
+        return None
+    key = normalize_group(prefer) if prefer is not None else ""
+    if not key or key == "all":
+        return None
+    for g in groups:
+        name = str(g.get("display_name") or g.get("name") or g.get("group") or "")
+        if normalize_group(name) == key:
+            return g
+    return None
+
+
+PROJECTED_RESET_GRACE_SECONDS = 180
+
+
+def _model_matches_group(model_name, group):
+    name = (model_name or "").strip().lower()
+    if not name:
+        return False
+    key = (group or "gemini").strip().lower()
+    if key == "all":
+        return True
+    if key == "gemini":
+        return name.startswith("gemini-") and ("argon" not in name)
+    if key == "argon":
+        return "argon" in name
+    if key == "claude":
+        return ("claude" in name) or ("gpt" in name)
+    return key in name
+
+
+def models_min_score(quota, group="gemini", threshold=0.15, now=None, observed_ts=0):
+    models = quota.get("models") or []
+    fracs = []
+    zero_models = []
+    low_resets = []
+    projected = False
+    thresh_val = 0.15 if threshold is None else max(0.0, float(threshold))
+    low_pct_cutoff = thresh_val * 100.0
+    obs_ts = float(observed_ts or 0)
+    for m in models:
+        if not isinstance(m, dict):
+            continue
+        name = str(m.get("name") or "")
+        if not _model_matches_group(name, group):
+            continue
+        pct = m.get("percentage")
+        if not isinstance(pct, (int, float)):
+            continue
+        frac = max(0.0, min(1.0, float(pct) / 100.0))
+        rts = parse_iso_utc(m.get("reset_time"))
+        if (
+            now is not None
+            and frac < 1.0
+            and rts is not None
+            and obs_ts > 0
+            and obs_ts < rts
+            and (rts + PROJECTED_RESET_GRACE_SECONDS) <= now
+        ):
+            frac = 1.0
+            projected = True
+        else:
+            if pct <= 0:
+                zero_models.append(name)
+            if rts is not None and pct <= low_pct_cutoff:
+                low_resets.append(rts)
+        fracs.append(frac)
+    if not fracs:
+        return None, [], None, False
+    bottleneck_reset = max(low_resets) if low_resets else None
+    return min(fracs), zero_models, bottleneck_reset, projected
+
+
+def format_duration_short(seconds):
+    if seconds is None:
+        return ""
+    secs = max(0, int(seconds))
+    if secs <= 0:
+        return "0s"
+    days, rem = divmod(secs, 86400)
+    hours, rem = divmod(rem, 3600)
+    mins, s = divmod(rem, 60)
+    if days > 0:
+        return "%dd%dh" % (days, hours) if hours > 0 else "%dd" % days
+    if hours > 0:
+        return "%dh%dm" % (hours, mins) if mins > 0 else "%dh" % hours
+    if mins > 0:
+        return "%dm%ds" % (mins, s) if s > 0 else "%dm" % mins
+    return "%ds" % s
+
+
+def _models_limiting_reset(quota, group="gemini", now=None, observed_ts=0):
+    models = quota.get("models") or []
+    obs_ts = float(observed_ts or 0)
+    limiting_frac = None
+    limiting_resets = []
+    for m in models:
+        if not isinstance(m, dict):
+            continue
+        name = str(m.get("name") or "")
+        if not _model_matches_group(name, group):
+            continue
+        pct = m.get("percentage")
+        if not isinstance(pct, (int, float)):
+            continue
+        frac = max(0.0, min(1.0, float(pct) / 100.0))
+        rts = parse_iso_utc(m.get("reset_time"))
+        if (
+            now is not None
+            and frac < 1.0
+            and rts is not None
+            and obs_ts > 0
+            and obs_ts < rts
+            and (rts + PROJECTED_RESET_GRACE_SECONDS) <= now
+        ):
+            frac = 1.0
+            rts = None
+        if limiting_frac is None or frac < limiting_frac - 1e-9:
+            limiting_frac = frac
+            limiting_resets = [rts] if rts is not None else []
+        elif abs(frac - limiting_frac) <= 1e-9 and rts is not None:
+            limiting_resets.append(rts)
+    if not limiting_resets:
+        return None
+    if now is not None:
+        future = [r for r in limiting_resets if r > now]
+        if future:
+            return min(future)
+    return max(limiting_resets)
+
+
+def _unknown_score(tier_incompatible=False):
+    return {
+        "known": False,
+        "min_frac": None,
+        "weekly_5h": None,
+        "w5h_frac": None,
+        "w5h_reset_ts": None,
+        "weekly_frac": None,
+        "weekly_reset_ts": None,
+        "active_weekly_ready": False,
+        "projected_reset": False,
+        "tier_incompatible": bool(tier_incompatible),
+        "models_min_frac": None,
+        "effective_frac": None,
+        "zero_models": [],
+        "reset_ts": None,
+        "reset_left_s": 0,
+        "bottleneck_window": None,
+        "bottleneck_reset_ts": None,
+        "bottleneck_reset_left_s": 0,
+        "stale": True,
+        "group_name": None,
+        "has_weekly_bucket": False,
+        "newest_observed_ts": 0,
+    }
+
+
+def quota_score(acct, now=None, group="gemini", threshold=0.15):
+    now = now if now is not None else time.time()
+    quota = (acct or {}).get("quota") or {}
+    norm_group = normalize_group(group) if group is not None else ""
+    if norm_group == "argon" and is_free_tier(acct):
+        return _unknown_score(tier_incompatible=True)
+
+    chosen = select_group(quota, group)
+    if norm_group in ("", "all"):
+        groups = [g for g in (quota.get("quota_groups") or []) if isinstance(g, dict)]
+    else:
+        groups = [chosen] if chosen else []
+
+    fracs, windowed, observed, low_resets, future_low_resets = [], [], [], [], []
+    w5h_vals, weekly_vals, weekly_resets = [], [], []
+    w5h_resets_future, w5h_resets_all, weekly_resets_future = [], [], []
+    has_weekly = False
+    bucket_projected = False
+    low_cutoff = 0.15 if threshold is None else max(0.0, float(threshold))
+    fallback_obs_ts = float(quota.get("last_updated") or 0)
+    for g in groups:
+        for b in (g.get("buckets") or []):
+            if not isinstance(b, dict):
+                continue
+            win = b.get("window")
+            if win == "weekly":
+                has_weekly = True
+            frac = b.get("remaining_fraction")
+            if not isinstance(frac, (int, float)):
+                continue
+            fval = float(frac)
+            obs = b.get("observed_at")
+            if isinstance(obs, (int, float)):
+                obs_ts = obs / 1000.0
+                observed.append(obs_ts)
+            else:
+                obs_ts = fallback_obs_ts
+            rts = parse_iso_utc(b.get("reset_time"))
+            expired_proj = False
+            if (
+                fval < 1.0
+                and rts is not None
+                and obs_ts > 0
+                and obs_ts < rts
+                and (rts + PROJECTED_RESET_GRACE_SECONDS) <= now
+            ):
+                fval = 1.0
+                bucket_projected = True
+                expired_proj = True
+            elif rts is not None and fval <= low_cutoff:
+                low_resets.append(rts)
+                if rts > now:
+                    future_low_resets.append(rts)
+            fracs.append(fval)
+            if win in ("5h", "weekly"):
+                windowed.append(fval)
+            if win == "5h":
+                w5h_vals.append(fval)
+                if rts is not None and not expired_proj:
+                    w5h_resets_all.append(rts)
+                    if rts > now:
+                        w5h_resets_future.append(rts)
+            elif win == "weekly":
+                weekly_vals.append(fval)
+                if rts is not None:
+                    weekly_resets.append(rts)
+                    if (not expired_proj) and rts > now:
+                        weekly_resets_future.append(rts)
+
+    newest = max(observed) if observed else fallback_obs_ts
+    models_min, zero_models, model_reset, model_projected = models_min_score(
+        quota,
+        group=group,
+        threshold=low_cutoff,
+        now=now,
+        observed_ts=newest,
+    )
+    if not fracs and models_min is None:
+        return _unknown_score()
+
+    weekly_5h = (min(windowed) if windowed else min(fracs)) if fracs else None
+    min_frac = min(fracs) if fracs else models_min
+    eff_candidates = [v for v in (weekly_5h, models_min) if v is not None]
+    effective_frac = min(eff_candidates) if eff_candidates else None
+    projected_reset = bool(bucket_projected or model_projected)
+
+    w5h_frac = min(w5h_vals) if w5h_vals else None
+    w5h_reset_ts = min(w5h_resets_future) if w5h_resets_future else (max(w5h_resets_all) if w5h_resets_all else None)
+    weekly_frac = min(weekly_vals) if weekly_vals else None
+    weekly_reset_ts = max(weekly_resets) if weekly_resets else None
+    weekly_future_reset_ts = max(weekly_resets_future) if weekly_resets_future else None
+    min_ready = max(low_cutoff, 0.15)
+    active_weekly_ready = bool(
+        has_weekly
+        and (not projected_reset)
+        and weekly_frac is not None
+        and (min_ready <= weekly_frac < 1.0)
+        and (weekly_reset_ts is not None and weekly_reset_ts > now)
+        and (w5h_frac is None or w5h_frac >= min_ready)
+        and (effective_frac is not None and effective_frac >= min_ready)
+    )
+
+    stale = (not newest) or ((now - newest) > STALE_SECONDS)
+
+    # Pick the bottleneck reset time ONLY from depleted/low windows (fval <= low_cutoff).
+    # If all windows are healthy above cutoff, do not report a multi-day weekly reset as a bottleneck lock.
+    future_candidates = list(future_low_resets)
+    if model_reset is not None and model_reset > now and (models_min is not None and models_min <= low_cutoff):
+        future_candidates.append(model_reset)
+
+    if future_candidates:
+        chosen_reset = max(future_candidates)
+    else:
+        fallback_candidates = list(low_resets)
+        if model_reset is not None and (models_min is not None and models_min <= low_cutoff):
+            fallback_candidates.append(model_reset)
+        chosen_reset = max(fallback_candidates) if fallback_candidates else None
+
+    reset_left_s = max(0, int(chosen_reset - now)) if (chosen_reset is not None and chosen_reset > now) else 0
+
+    bottleneck_window = None
+    bn_ts = None
+    if w5h_frac is None and weekly_frac is None:
+        bottleneck_window = None
+        bn_ts = None
+    elif weekly_frac is None:
+        bottleneck_window = "5h"
+        bn_ts = w5h_reset_ts
+    elif w5h_frac is None:
+        bottleneck_window = "weekly"
+        bn_ts = weekly_future_reset_ts or weekly_reset_ts
+    elif weekly_frac < w5h_frac - 1e-9:
+        bottleneck_window = "weekly"
+        bn_ts = weekly_future_reset_ts or weekly_reset_ts
+    elif w5h_frac < weekly_frac - 1e-9:
+        bottleneck_window = "5h"
+        bn_ts = w5h_reset_ts
+    else:
+        w5h_f = w5h_reset_ts if (w5h_reset_ts is not None and w5h_reset_ts > now) else None
+        wk_f = weekly_future_reset_ts
+        if w5h_frac >= 1.0 - 1e-9:
+            if w5h_f is not None and (wk_f is None or w5h_f <= wk_f):
+                bottleneck_window, bn_ts = "5h", w5h_f
+            elif wk_f is not None:
+                bottleneck_window, bn_ts = "weekly", wk_f
+        elif w5h_frac <= 0.0 + 1e-9:
+            if wk_f is not None and (w5h_f is None or wk_f >= w5h_f):
+                bottleneck_window, bn_ts = "weekly", wk_f
+            elif w5h_f is not None:
+                bottleneck_window, bn_ts = "5h", w5h_f
+            else:
+                bottleneck_window, bn_ts = "weekly", (weekly_reset_ts or w5h_reset_ts)
+        else:
+            if wk_f is not None:
+                bottleneck_window, bn_ts = "weekly", wk_f
+            elif w5h_f is not None:
+                bottleneck_window, bn_ts = "5h", w5h_f
+            else:
+                bottleneck_window, bn_ts = "weekly", (weekly_reset_ts or w5h_reset_ts)
+
+    if models_min is not None and (weekly_5h is None or models_min < weekly_5h - 1e-9):
+        lm_ts = _models_limiting_reset(quota, group=group, now=now, observed_ts=newest)
+        if lm_ts is not None and lm_ts > now:
+            bottleneck_window = "model"
+            bn_ts = lm_ts
+
+    bottleneck_reset_left_s = max(0, int(bn_ts - now)) if (bn_ts is not None and bn_ts > now) else 0
+
+    group_name = (
+        str((chosen or {}).get("display_name") or (chosen or {}).get("name") or "")
+        or (norm_group if norm_group not in ("", "all") else "all")
+    )
+
+    return {
+        "known": True,
+        "min_frac": min_frac,
+        "weekly_5h": weekly_5h,
+        "w5h_frac": w5h_frac,
+        "w5h_reset_ts": w5h_reset_ts,
+        "weekly_frac": weekly_frac,
+        "weekly_reset_ts": weekly_reset_ts,
+        "active_weekly_ready": active_weekly_ready,
+        "projected_reset": projected_reset,
+        "tier_incompatible": False,
+        "models_min_frac": models_min,
+        "effective_frac": effective_frac,
+        "zero_models": zero_models,
+        "reset_ts": chosen_reset,
+        "reset_left_s": reset_left_s,
+        "bottleneck_window": bottleneck_window,
+        "bottleneck_reset_ts": bn_ts,
+        "bottleneck_reset_left_s": bottleneck_reset_left_s,
+        "stale": stale,
+        "group_name": group_name,
+        "has_weekly_bucket": has_weekly,
+        "newest_observed_ts": newest,
+    }
+
+
+def prune_cooldowns(state, now=None):
+    now = now if now is not None else time.time()
+    cds = state.get("account_cooldowns")
+    if not isinstance(cds, dict):
+        state["account_cooldowns"] = {}
+        return state["account_cooldowns"]
+    alive = {}
+    for email, info in cds.items():
+        if not isinstance(info, dict):
+            continue
+        em_low = email.strip().lower()
+        if not em_low:
+            continue
+        top_until = info.get("until") or 0
+        raw_groups = info.get("groups")
+        live_groups = {}
+        if isinstance(raw_groups, dict):
+            for g_key, g_info in raw_groups.items():
+                if not isinstance(g_info, dict):
+                    continue
+                g_until = g_info.get("until") or 0
+                if g_until > now:
+                    live_groups[normalize_group(g_key)] = g_info
+        if top_until > now and live_groups:
+            entry = dict(info)
+            entry["groups"] = live_groups
+            alive[em_low] = entry
+        elif top_until > now:
+            entry = dict(info)
+            entry.pop("groups", None)
+            alive[em_low] = entry
+        elif live_groups:
+            alive[em_low] = {"groups": live_groups}
+    state["account_cooldowns"] = alive
+    return alive
+
+
+def set_account_cooldown(state, email, until_ts, reason, now=None, group=None):
+    if not email:
+        return
+    now = now if now is not None else time.time()
+    cds = prune_cooldowns(state, now=now)
+    key = email.strip().lower()
+    prev = cds.get(key) or {}
+    norm_g = normalize_group(group) if group is not None else None
+    if norm_g and norm_g != "all":
+        groups = dict(prev.get("groups") or {})
+        prev_g = groups.get(norm_g) or {}
+        until = max(int(until_ts), int(prev_g.get("until") or 0))
+        groups[norm_g] = {"until": until, "reason": str(reason), "set_at": int(now)}
+        entry = dict(prev)
+        entry["groups"] = groups
+        cds[key] = entry
+        return
+    until = max(int(until_ts), int(prev.get("until") or 0))
+    entry = {"until": until, "reason": str(reason), "set_at": int(now)}
+    if isinstance(prev.get("groups"), dict) and prev["groups"]:
+        entry["groups"] = dict(prev["groups"])
+    cds[key] = entry
+
+
+def quarantine_left(state_or_cds, email, now=None, group=None):
+    if not email:
+        return 0
+    now = now if now is not None else time.time()
+    cds = state_or_cds.get("account_cooldowns", state_or_cds) if isinstance(state_or_cds, dict) else {}
+    if not isinstance(cds, dict):
+        return 0
+    info = cds.get(email.strip().lower())
+    if not isinstance(info, dict):
+        return 0
+    norm_g = normalize_group(group) if group is not None else None
+    if norm_g and norm_g != "all":
+        groups = info.get("groups")
+        if isinstance(groups, dict):
+            g_info = groups.get(norm_g)
+            g_until = (g_info.get("until") or 0) if isinstance(g_info, dict) else 0
+            top_until = info.get("until") or 0
+            return max(0, int(max(g_until, top_until) - now))
+        return max(0, int((info.get("until") or 0) - now))
+    max_until = info.get("until") or 0
+    groups = info.get("groups")
+    if isinstance(groups, dict):
+        for g_info in groups.values():
+            if isinstance(g_info, dict):
+                max_until = max(max_until, g_info.get("until") or 0)
+    return max(0, int(max_until - now))
+
+
+def account_cooldown_until_set(state_or_cds, email, now=None):
+    if not email:
+        return []
+    now = now if now is not None else time.time()
+    cds = state_or_cds.get("account_cooldowns", state_or_cds) if isinstance(state_or_cds, dict) else {}
+    if not isinstance(cds, dict):
+        return []
+    info = cds.get(email.strip().lower())
+    if not isinstance(info, dict):
+        return []
+    untils = []
+    top_until = info.get("until") or 0
+    if top_until > now:
+        untils.append(int(top_until))
+    groups = info.get("groups")
+    if isinstance(groups, dict):
+        for g_info in groups.values():
+            if isinstance(g_info, dict):
+                g_until = g_info.get("until") or 0
+                if g_until > now:
+                    untils.append(int(g_until))
+    return untils
+
+
+def _above_threshold(eff, threshold):
+    if eff is None:
+        return False
+    thresh_val = 0.15 if threshold is None else max(0.0, float(threshold))
+    return eff > thresh_val
+
+
+def _group_low_reset_times(acct, group, now, threshold=0.15):
+    """Collect reset timestamps from low buckets and score reset_ts for a given group."""
+    score = quota_score(acct, now=now, group=group, threshold=threshold)
+    if not score["known"] or _above_threshold(score.get("effective_frac"), threshold):
+        return score, []
+    resets = []
+    if score.get("reset_ts"):
+        resets.append(score["reset_ts"])
+    quota = (acct or {}).get("quota") or {}
+    low_cutoff = 0.15 if threshold is None else max(0.0, float(threshold))
+    chosen = select_group(quota, group)
+    if chosen and normalize_group(chosen.get("display_name") or chosen.get("name") or chosen.get("group")) == normalize_group(group):
+        for b in (chosen.get("buckets") or []):
+            if not isinstance(b, dict):
+                continue
+            frac = b.get("remaining_fraction")
+            if isinstance(frac, (int, float)) and float(frac) <= low_cutoff:
+                rts = parse_iso_utc(b.get("reset_time"))
+                if rts is not None:
+                    resets.append(rts)
+    return score, resets
+
+
+_CLAUDE_LINE_RE = re.compile(r"(?i)(?:\bclaude\b|claude[-_/\s]|sonnet|opus|haiku)")
+_GEMINI_LINE_RE = re.compile(r"(?i)(?:(?<!\.)\bgemini\b(?!\s*/)|(?<!\.)gemini[-_\s]|hydrogen|neon|carbon)")
+
+
+def infer_429_group(acct, target_group, hit_reset_secs, now, threshold=0.15, tolerance_s=300, line_summary=""):
+    """Infer which quota group a generic 429 error belongs to using line keywords or reset-time matching."""
+    norm_target = normalize_group(target_group)
+    if norm_target != "all" and line_summary:
+        has_claude = bool(_CLAUDE_LINE_RE.search(line_summary))
+        has_gemini = bool(_GEMINI_LINE_RE.search(line_summary))
+        if has_claude and not has_gemini:
+            return "claude", "line_keyword_claude"
+        if has_gemini and not has_claude:
+            return "gemini", "line_keyword_gemini"
+    if not acct or not hit_reset_secs or hit_reset_secs <= 0 or norm_target == "all":
+        return norm_target, "default"
+    hit_reset_ts = float(now) + float(hit_reset_secs)
+    target_score, target_resets = _group_low_reset_times(acct, norm_target, now, threshold=threshold)
+    if any(abs(rts - hit_reset_ts) <= tolerance_s for rts in target_resets):
+        return norm_target, "target_group_reset_match"
+    target_alive = bool(
+        target_score["known"]
+        and (
+            _above_threshold(target_score.get("effective_frac"), threshold)
+            or ((target_score.get("effective_frac") or 0.0) > 0.0 and not target_score.get("zero_models"))
+        )
+    )
+    if target_alive:
+        quota = acct.get("quota") or {}
+        other_cutoff = max(0.05, 0.15 if threshold is None else float(threshold))
+        other_groups = []
+        seen = set()
+        for g in (quota.get("quota_groups") or []):
+            if not isinstance(g, dict):
+                continue
+            other_g = normalize_group(g.get("display_name") or g.get("name") or g.get("group"))
+            if other_g not in ("gemini", "claude") or other_g == norm_target or other_g in seen:
+                continue
+            seen.add(other_g)
+            other_groups.append(other_g)
+            _other_score, other_resets = _group_low_reset_times(acct, other_g, now, threshold=other_cutoff)
+            if any(abs(rts - hit_reset_ts) <= tolerance_s for rts in other_resets):
+                return other_g, "other_group_reset_match"
+        # Snapshot lags up to ~5m behind a live 429: if target_group has no bucket
+        # matching hit_reset_ts at any fraction, check other groups' future reset_time.
+        _, target_any_resets = _group_low_reset_times(acct, norm_target, now, threshold=1.0)
+        if not any(abs(rts - hit_reset_ts) <= tolerance_s for rts in target_any_resets):
+            for other_g in other_groups:
+                _, other_any_resets = _group_low_reset_times(acct, other_g, now, threshold=1.0)
+                if any(rts > now and abs(rts - hit_reset_ts) <= tolerance_s for rts in other_any_resets):
+                    return other_g, "other_group_any_reset_match"
+    return norm_target, "default"
+
+
+def reconcile_cooldowns(state, accounts_by_email, group, threshold, now=None, tolerance_s=300, stairs=None):
+    """Migrate legacy cross-group cooldowns and heal stale long locks contradicted by fresh snapshots."""
+    now = now if now is not None else time.time()
+    norm_group = normalize_group(group)
+    cds = prune_cooldowns(state, now=now)
+    if norm_group == "all" or not isinstance(accounts_by_email, dict):
+        return []
+    stair_active = bool(stairs) and norm_group == "gemini"
+    heal_threshold = float(stairs[-1]) if stair_active else threshold
+    healed = []
+    for em_low, info in list(cds.items()):
+        acct = accounts_by_email.get(em_low)
+        if not acct:
+            continue
+        target_score = quota_score(acct, now=now, group=norm_group, threshold=heal_threshold)
+        target_alive = bool(
+            target_score["known"]
+            and _above_threshold(target_score.get("effective_frac"), heal_threshold)
+            and (not stair_active or not target_score.get("zero_models"))
+        )
+        has_groups = isinstance(info.get("groups"), dict) and bool(info["groups"])
+        is_legacy = ("until" in info) and (not has_groups)
+
+        # Case A: migrate legacy unscoped cooldown matching another depleted group's reset time.
+        if (
+            is_legacy
+            and norm_group in ("gemini", "claude")
+            and str(info.get("reason") or "") not in ("manual_rotate", "rotate_manual")
+            and target_alive
+            and (not target_score.get("stale"))
+            and (not target_score.get("projected_reset"))
+        ):
+            other_g = "claude" if norm_group == "gemini" else "gemini"
+            _other_score, other_resets = _group_low_reset_times(acct, other_g, now, threshold=threshold)
+            legacy_until = int(info.get("until") or 0)
+            if any(abs(rts - legacy_until) <= tolerance_s for rts in other_resets):
+                cds[em_low] = {
+                    "groups": {
+                        other_g: {
+                            "until": legacy_until,
+                            "reason": str(info.get("reason") or "migrated"),
+                            "set_at": int(info.get("set_at") or 0),
+                        }
+                    }
+                }
+                healed.append((em_low, "migrated_to_%s" % other_g))
+                continue
+
+        # Case B: heal stale/misattributed long lock or legacy threshold long lock in stair mode.
+        entry = info if is_legacy else (info.get("groups") or {}).get(norm_group)
+        if isinstance(entry, dict) and (entry.get("until") or 0) > now:
+            reason = str(entry.get("reason") or "")
+            set_at = int(entry.get("set_at") or 0)
+            until = int(entry.get("until") or 0)
+            is_legacy_threshold_stair_heal = bool(
+                stair_active
+                and reason in ("threshold_idle", "threshold_max_wait", "threshold_urgent", "threshold_cli")
+                and set_at > 0
+                and (until - set_at) > max(DEFAULT_QUARANTINE_SECONDS, STAIR_DEBOUNCE_SECONDS)
+                and target_alive
+                and (not target_score.get("projected_reset"))
+            )
+            is_stale_long_lock_heal = bool(
+                reason not in ("manual_rotate", "rotate_manual")
+                and set_at > 0
+                and (until - set_at) > DEFAULT_QUARANTINE_SECONDS
+                and target_alive
+                and (not target_score.get("stale"))
+                and (not target_score.get("projected_reset"))
+                and target_score.get("has_weekly_bucket")
+                and float(target_score.get("newest_observed_ts") or 0) > (set_at + 60)
+            )
+            if is_legacy_threshold_stair_heal or is_stale_long_lock_heal:
+                if is_legacy:
+                    cds.pop(em_low, None)
+                else:
+                    info["groups"].pop(norm_group, None)
+                    if (not info["groups"]) and ((info.get("until") or 0) <= now):
+                        cds.pop(em_low, None)
+                healed.append((em_low, "healed_%s" % norm_group))
+    return healed
+
+
+def pick_healthy(threshold, exclude_email=None, now=None, group="gemini", cooldowns=None, allow_fallback=False):
+    now = now if now is not None else time.time()
+    cds = cooldowns if isinstance(cooldowns, dict) else {}
+    excl = (exclude_email or "").strip().lower()
+    safe_floor = max(float(threshold or 0.0), float(SAFE_TARGET_FLOOR))
+    table = []
+    for acct in list_accounts():
+        if not usable(acct):
+            continue
+        score = quota_score(acct, now, group, threshold=threshold)
+        table.append((acct, score))
+
+    def _is_reset_waiting(s):
+        return bool(
+            s.get("known")
+            and not _above_threshold(s.get("effective_frac"), threshold)
+            and (s.get("reset_left_s") or 0) > 0
+        )
+
+    def rank(item):
+        acct, s = item
+        q_left = quarantine_left(cds, acct.get("email"), now, group=group)
+        quarantined = 1 if (q_left > 0 or _is_reset_waiting(s)) else 0
+        if not s["known"]:
+            return (quarantined, 2, 1, 1, 1, 0.0, 0.0, 0)
+        below = 0 if _above_threshold(s["effective_frac"], threshold) else 1
+        fresh = 0 if not s["stale"] else 1
+        projected = 1 if s.get("projected_reset") else 0
+        active_weekly_rank = 0 if (below == 0 and s.get("active_weekly_ready")) else 1
+        eff = s["effective_frac"] if s["effective_frac"] is not None else 0.0
+        w5 = s["weekly_5h"] if s["weekly_5h"] is not None else 0.0
+        r_left = int(s.get("reset_left_s") or 0)
+        return (quarantined, below, fresh, projected, active_weekly_rank, -eff, -w5, r_left)
+
+    table.sort(key=rank)
+    for acct, s in table:
+        em = (acct.get("email") or "").lower()
+        if excl and em == excl:
+            continue
+        if quarantine_left(cds, em, now, group=group) > 0:
+            continue
+        if s["known"] and _above_threshold(s["effective_frac"], safe_floor):
+            return acct, s, table
+
+    if allow_fallback:
+        for acct, s in table:
+            em = (acct.get("email") or "").lower()
+            if excl and em == excl:
+                continue
+            if quarantine_left(cds, em, now, group=group) > 0:
+                continue
+            if s.get("tier_incompatible"):
+                continue
+            if _is_reset_waiting(s):
+                continue
+            if s["known"] and not _above_threshold(s["effective_frac"], threshold):
+                continue
+            return acct, s, table
+
+    return None, None, table
+
+
+def pick_rotate_candidate(
+    threshold,
+    exclude_email=None,
+    now=None,
+    group="gemini",
+    cooldowns=None,
+    gemini_guard=True,
+):
+    """Pick the best healthy candidate to rotate to, excluding current account.
+
+    When rotating for a non-gemini group (e.g. claude/gpt) with gemini_guard=True,
+    prefer a candidate whose gemini quota is also above threshold so the background
+    gemini watch daemon will not immediately bounce it back.
+    """
+    now = now if now is not None else time.time()
+    cds = cooldowns if isinstance(cooldowns, dict) else {}
+    excl = (exclude_email or "").strip().lower()
+    norm_group = normalize_group(group)
+
+    fallback_acct, fallback_score, table = pick_healthy(
+        threshold,
+        exclude_email=exclude_email,
+        now=now,
+        group=group,
+        cooldowns=cds,
+        allow_fallback=False,
+    )
+    if fallback_acct is None or norm_group == "gemini" or not gemini_guard:
+        return fallback_acct, fallback_score, table, None
+
+    for acct, s in table:
+        em = (acct.get("email") or "").lower()
+        if excl and em == excl:
+            continue
+        if quarantine_left(cds, em, now, group=group) > 0:
+            continue
+        if not (s["known"] and _above_threshold(s["effective_frac"], threshold)):
+            continue
+        if quarantine_left(cds, em, now, group="gemini") > 0:
+            continue
+        gem_s = quota_score(acct, now=now, group="gemini", threshold=threshold)
+        if gem_s["known"] and _above_threshold(gem_s["effective_frac"], threshold):
+            return acct, s, table, None
+
+    return fallback_acct, fallback_score, table, "selected_account_gemini_below_threshold"
+
+
+def parse_stair_thresholds(raw, group="gemini"):
+    if normalize_group(group) != "gemini":
+        return None
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        s = raw.strip().lower()
+        if s in ("", "off", "none", "false"):
+            return None
+        parts = [p.strip() for p in s.split(",") if p.strip()]
+    elif isinstance(raw, (list, tuple)):
+        if not raw:
+            return None
+        parts = list(raw)
+    else:
+        return None
+    vals = []
+    seen = set()
+    for p in parts:
+        try:
+            v = round(float(p), 4)
+        except (TypeError, ValueError):
+            continue
+        if v < 0.0 or v > 1.0 or v in seen:
+            continue
+        seen.add(v)
+        vals.append(v)
+    if not vals:
+        return None
+    vals.sort(reverse=True)
+    return tuple(vals)
+
+
+def format_tier_label(floor):
+    if floor is None:
+        return "exhausted"
+    return "T%.0f%%" % (float(floor) * 100.0)
+
+
+def tier_index_for_eff(eff, stairs):
+    if not stairs:
+        return 0
+    if eff is None:
+        return len(stairs)
+    for i, fl in enumerate(stairs):
+        if eff > fl + 1e-12:
+            return i
+    return len(stairs)
+
+
+def _safe_stage_idx(val, num_stairs):
+    try:
+        idx = int(val)
+    except (TypeError, ValueError):
+        idx = 0
+    return min(max(0, idx), max(0, int(num_stairs) - 1))
+
+
+def is_burn_through(score, burn_through_seconds=STAIR_BURN_THROUGH_SECONDS):
+    if not score or not score.get("known"):
+        return False
+    eff = score.get("effective_frac")
+    if eff is None or float(eff) <= 0.0 or score.get("zero_models"):
+        return False
+    if score.get("bottleneck_window") not in ("5h", "weekly"):
+        return False
+    left_s = int(score.get("bottleneck_reset_left_s") or 0)
+    return 0 < left_s <= int(burn_through_seconds)
+
+
+def reconcile_gemini_stages(state, by_email, stairs, now=None):
+    """Auto-reset gemini_stages entries back to stage 0 when quota genuinely recovers."""
+    if not stairs or not isinstance(state, dict) or not isinstance(by_email, dict):
+        return []
+    stages = state.get("gemini_stages")
+    if not isinstance(stages, dict) or not stages:
+        return []
+    now = now if now is not None else time.time()
+    top_floor = float(stairs[0])
+    resets = []
+    for em_low, entry in list(stages.items()):
+        if not isinstance(entry, dict):
+            continue
+        if _safe_stage_idx(entry.get("stage_idx", 0), len(stairs)) <= 0:
+            continue
+        acct = by_email.get((em_low or "").strip().lower())
+        if not acct:
+            continue
+        s = quota_score(acct, now=now, group="gemini", threshold=top_floor)
+        if not s.get("known"):
+            continue
+        cur_eff = s.get("effective_frac")
+        cur_reset_ts = s.get("bottleneck_reset_ts") or s.get("reset_ts")
+        prev_reset_ts = entry.get("reset_ts")
+        prev_eff = entry.get("last_eff")
+
+        reason = None
+        if cur_eff is not None and cur_eff > top_floor + 1e-12:
+            reason = "eff_above_top"
+        elif (
+            prev_reset_ts is not None
+            and cur_reset_ts is not None
+            and (float(cur_reset_ts) - float(prev_reset_ts)) > STAIR_RECOVERY_RESET_ADVANCE_SECONDS
+        ):
+            reason = "reset_advanced"
+        elif (
+            prev_eff is not None
+            and cur_eff is not None
+            and (float(cur_eff) - float(prev_eff)) >= STAIR_RECOVERY_EFF_JUMP - 1e-9
+        ):
+            reason = "eff_rebound"
+
+        if reason:
+            stages[em_low] = {
+                "stage_idx": 0,
+                "floor": round(top_floor, 4),
+                "reset_ts": cur_reset_ts,
+                "last_eff": None if cur_eff is None else round(float(cur_eff), 4),
+                "updated_at": int(now),
+            }
+            resets.append((em_low, reason))
+    return resets
+
+
+def advance_gemini_stage(state, email, score, stairs, now=None):
+    """Advance gemini_stages[email] ONLY when daemon auto-switches out on Gemini stair floor."""
+    now = now if now is not None else time.time()
+    em_low = (email or "").strip().lower()
+    stages = state.setdefault("gemini_stages", {})
+    cur = stages.get(em_low) if isinstance(stages.get(em_low), dict) else {}
+    cur_idx = _safe_stage_idx(cur.get("stage_idx", 0), len(stairs))
+    eff = score.get("effective_frac") if isinstance(score, dict) else None
+    new_idx = len(stairs) - 1
+    if eff is not None:
+        for i in range(cur_idx + 1, len(stairs)):
+            if stairs[i] < eff - 1e-12:
+                new_idx = i
+                break
+    new_idx = max(cur_idx, new_idx)
+    entry = {
+        "stage_idx": new_idx,
+        "floor": round(float(stairs[new_idx]), 4),
+        "reset_ts": (score.get("bottleneck_reset_ts") or score.get("reset_ts")) if isinstance(score, dict) else None,
+        "last_eff": None if eff is None else round(float(eff), 4),
+        "updated_at": int(now),
+    }
+    stages[em_low] = entry
+    return entry
+
+
+def align_gemini_stage_on_enter(state, email, score, stairs, now=None):
+    """Align gemini_stages[email] downward (higher stage_idx) when daemon auto-switches into a lower-tier account."""
+    if not stairs or not isinstance(state, dict) or not email or not isinstance(score, dict):
+        return None
+    eff = score.get("effective_frac")
+    if eff is None:
+        return None
+    now = now if now is not None else time.time()
+    em_low = email.strip().lower()
+    stages = state.setdefault("gemini_stages", {})
+    cur = stages.get(em_low) if isinstance(stages.get(em_low), dict) else {}
+    cur_idx = _safe_stage_idx(cur.get("stage_idx", 0), len(stairs)) if cur else 0
+    target_idx = min(tier_index_for_eff(eff, stairs), len(stairs) - 1)
+    if target_idx <= cur_idx:
+        return None
+    entry = {
+        "stage_idx": target_idx,
+        "floor": round(float(stairs[target_idx]), 4),
+        "reset_ts": score.get("bottleneck_reset_ts") or score.get("reset_ts"),
+        "last_eff": round(float(eff), 4),
+        "updated_at": int(now),
+    }
+    stages[em_low] = entry
+    return entry
+
+
+def get_account_stage_info(state, email, score, stairs, burn_through_seconds=STAIR_BURN_THROUGH_SECONDS):
+    em_low = (email or "").strip().lower()
+    stages = state.get("gemini_stages") if isinstance(state, dict) else None
+    entry = stages.get(em_low) if isinstance(stages, dict) else None
+    stage_idx = _safe_stage_idx(entry.get("stage_idx", 0), len(stairs)) if isinstance(entry, dict) else 0
+    base_floor = float(stairs[stage_idx])
+    bt = is_burn_through(score, burn_through_seconds=burn_through_seconds)
+    eff_floor = 0.0 if bt else base_floor
+    bn_left = int(score.get("bottleneck_reset_left_s") or 0) if isinstance(score, dict) else 0
+    return {
+        "stage_idx": stage_idx,
+        "stage_label": format_tier_label(base_floor),
+        "base_floor": round(base_floor, 4),
+        "floor": round(eff_floor, 4),
+        "burn_through": bt,
+        "bottleneck_window": score.get("bottleneck_window") if isinstance(score, dict) else None,
+        "bottleneck_reset_ts": score.get("bottleneck_reset_ts") if isinstance(score, dict) else None,
+        "bottleneck_reset_left_s": bn_left,
+        "bottleneck_reset_left_human": format_duration_short(bn_left) if bn_left > 0 else "",
+    }
+
+
+def _tier_active_weekly_ready(score, tier_floor, now):
+    if not score or not score.get("known") or score.get("projected_reset"):
+        return False
+    if not score.get("has_weekly_bucket"):
+        return False
+    wk = score.get("weekly_frac")
+    wk_rts = score.get("weekly_reset_ts")
+    w5h = score.get("w5h_frac")
+    eff = score.get("effective_frac")
+    return bool(
+        wk is not None
+        and (float(tier_floor) < wk < 1.0)
+        and (wk_rts is not None and wk_rts > now)
+        and (w5h is None or w5h > float(tier_floor))
+        and (eff is not None and eff > float(tier_floor))
+    )
+
+
+def pick_healthy_stair(
+    stairs,
+    exclude_email=None,
+    now=None,
+    group="gemini",
+    cooldowns=None,
+    active_eff=None,
+    require_upgrade=False,
+    min_delta=STAIR_MIN_DELTA,
+):
+    now = now if now is not None else time.time()
+    cds = cooldowns if isinstance(cooldowns, dict) else {}
+    excl = (exclude_email or "").strip().lower()
+    top_floor = float(stairs[0])
+    table = []
+    for acct in list_accounts():
+        if not usable(acct):
+            continue
+        score = quota_score(acct, now, group, threshold=top_floor)
+        table.append((acct, score))
+
+    def _eligible_for_tier(acct, s, tier_floor):
+        em = (acct.get("email") or "").lower()
+        if quarantine_left(cds, em, now, group=group) > 0:
+            return False
+        if not s.get("known"):
+            return False
+        eff = s.get("effective_frac")
+        mod_min = s.get("models_min_frac")
+        # 安全下限：T0% 阶梯允许只比 0% 高一点点的号成为目标，会切进“将死号”后干等重置。
+        hard_floor = max(float(tier_floor), float(SAFE_TARGET_FLOOR))
+        if eff is None or eff <= hard_floor + 1e-12:
+            return False
+        if mod_min is not None and mod_min <= 0.0:
+            return False
+        return True
+
+    def _stair_rank(item, tier_floor):
+        acct, s = item
+        fresh = 0 if not s["stale"] else 1
+        projected = 1 if s.get("projected_reset") else 0
+        awr = 0 if _tier_active_weekly_ready(s, tier_floor, now) else 1
+        bn_left = int(s.get("bottleneck_reset_left_s") or 0)
+        imminent_key = bn_left if bn_left > 0 else 10**12
+        eff = s["effective_frac"] if s["effective_frac"] is not None else 0.0
+        w5 = s["weekly_5h"] if s["weekly_5h"] is not None else 0.0
+        return (fresh, projected, awr, imminent_key, -eff, -w5)
+
+    def _table_rank(item):
+        acct, s = item
+        em = (acct.get("email") or "").lower()
+        q_left = quarantine_left(cds, em, now, group=group)
+        quarantined = 1 if q_left > 0 else 0
+        if not s.get("known"):
+            return (quarantined, len(stairs) + 1, 1, 1, 1, 10**12, 0.0, 0.0)
+        t_idx = tier_index_for_eff(s.get("effective_frac"), stairs)
+        t_floor = stairs[min(t_idx, len(stairs) - 1)]
+        rk = _stair_rank(item, t_floor)
+        return (quarantined, t_idx) + rk
+
+    table.sort(key=_table_rank)
+
+    pool_tier_floor = None
+    for tier_floor in stairs:
+        if any(_eligible_for_tier(acct, s, tier_floor) for acct, s in table):
+            pool_tier_floor = float(tier_floor)
+            break
+
+    active_tier_idx = tier_index_for_eff(active_eff, stairs) if (require_upgrade and active_eff is not None) else None
+    for tier_floor in stairs:
+        candidates = []
+        for acct, s in table:
+            em = (acct.get("email") or "").lower()
+            if excl and em == excl:
+                continue
+            if not _eligible_for_tier(acct, s, tier_floor):
+                continue
+            if require_upgrade and active_eff is not None:
+                eff = s.get("effective_frac")
+                cand_tier_idx = tier_index_for_eff(eff, stairs)
+                if not ((cand_tier_idx < active_tier_idx) or ((eff - active_eff) >= float(min_delta) - 1e-9)):
+                    continue
+            candidates.append((acct, s))
+        if candidates:
+            candidates.sort(key=lambda item: _stair_rank(item, tier_floor))
+            picked_acct, picked_score = candidates[0]
+            return picked_acct, picked_score, table, pool_tier_floor, float(tier_floor)
+
+    return None, None, table, pool_tier_floor, None
+
+
+def describe_table(
+    table,
+    desktop_email,
+    cli_email,
+    cooldowns=None,
+    now=None,
+    threshold=0.15,
+    group=None,
+    stairs=None,
+    gemini_stages=None,
+    burn_through_seconds=STAIR_BURN_THROUGH_SECONDS,
+):
+    now = now if now is not None else time.time()
+    cds = cooldowns if isinstance(cooldowns, dict) else {}
+    d_low = (desktop_email or "").strip().lower()
+    c_low = (cli_email or "").strip().lower()
+    stages_map = gemini_stages if isinstance(gemini_stages, dict) else {}
+    rows = []
+    for acct, s in table:
+        em = acct.get("email") or ""
+        em_low = em.lower()
+        q_left = quarantine_left(cds, em_low, now, group=group)
+        r_left = int(s.get("reset_left_s") or 0)
+        bn_left = int(s.get("bottleneck_reset_left_s") or 0)
+        stair_extra = None
+        if stairs:
+            eff = s.get("effective_frac")
+            t_idx = tier_index_for_eff(eff, stairs)
+            t_floor = stairs[t_idx] if t_idx < len(stairs) else None
+            st_entry = stages_map.get(em_low) if isinstance(stages_map.get(em_low), dict) else {}
+            st_idx = _safe_stage_idx(st_entry.get("stage_idx", 0), len(stairs)) if st_entry else 0
+            st_floor = float(stairs[st_idx])
+            bt = is_burn_through(s, burn_through_seconds=burn_through_seconds)
+            eff_floor = 0.0 if bt else round(st_floor, 4)
+            stair_extra = {
+                "tier_idx": t_idx,
+                "tier_floor": None if t_floor is None else round(float(t_floor), 4),
+                "tier_label": format_tier_label(t_floor),
+                "stage_idx": st_idx,
+                "stage_floor": round(st_floor, 4),
+                "stage_label": format_tier_label(st_floor),
+                "burn_through": bt,
+                "effective_floor": eff_floor,
+            }
+            row_threshold = eff_floor
+        else:
+            row_threshold = threshold
+        below = bool(s.get("known") and not _above_threshold(s.get("effective_frac"), row_threshold))
+        lock_left = max(q_left, r_left if below else 0)
+        row = {
+            "email": em,
+            "is_desktop_account": bool(d_low) and em_low == d_low,
+            "is_cli_account": bool(c_low) and em_low == c_low,
+            "weekly_5h": None if s["weekly_5h"] is None else round(s["weekly_5h"], 4),
+            "min_frac": None if s["min_frac"] is None else round(s["min_frac"], 4),
+            "models_min_frac": None if s["models_min_frac"] is None else round(s["models_min_frac"], 4),
+            "effective_frac": None if s["effective_frac"] is None else round(s["effective_frac"], 4),
+            "zero_models": list(s.get("zero_models") or []),
+            "quarantine_left_s": q_left,
+            "reset_ts": s.get("reset_ts"),
+            "reset_left_s": r_left,
+            "reset_left_human": format_duration_short(r_left) if r_left > 0 else "",
+            "bottleneck_window": s.get("bottleneck_window"),
+            "bottleneck_reset_ts": s.get("bottleneck_reset_ts"),
+            "bottleneck_reset_left_s": bn_left,
+            "bottleneck_reset_left_human": format_duration_short(bn_left) if bn_left > 0 else "",
+            "lock_left_s": lock_left,
+            "lock_left_human": format_duration_short(lock_left) if lock_left > 0 else "",
+            "below_threshold": below,
+            "stale": s["stale"],
+            "group": s.get("group_name"),
+        }
+        if stair_extra is not None:
+            row.update(stair_extra)
+        rows.append(row)
+    return rows

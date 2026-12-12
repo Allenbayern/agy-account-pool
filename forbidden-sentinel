@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+"""forbidden-sentinel v1 — 号池 forbidden_models 假冻结哨兵（2026-12-10）
+
+背景（上游 bug）：Antigravity Tools (github.com/lbjlaq/Antigravity-Manager) 在回退到
+Google 沙盒端点时收到的是 ÜberProxy 的 **HTML 403 页**，它没先判断 HTML 就对整页分词找
+"模型名"，抓到了页面里隐藏链接的 id="columbo403-link"（`columb`+`o4`+`03-link` 命中 o4 家族），
+于是把垃圾串写进 accounts/*.json 的 forbidden_models。更危险的变体是写入纯家族名
+"gemini"/"claude"，会把健康账号永久踢出该家族调度池且**永不自动解冻** → 小池被打穿 → 全池 429。
+上游 issue: https://github.com/lbjlaq/Antigravity-Manager/issues/4257
+
+本哨兵做什么：
+  1) 走工具自己的本地 API（Bearer api_key）只读账号，分类 forbidden_models：
+     family（纯家族名，高危假锁）/ debris（HTML 残留）/ real（官方目录内真模型）/ unknown（人工确认）
+  2) 默认只报告；--fix 才对 family + debris 调 remove-forbidden-model 清掉（不碰 real/unknown）
+  3) 报告落到 state 目录 + 日志；退出码 0=干净 1=有需要处理 2=运行异常
+  4) --check-upstream-if-stale N：超过 N 小时才查一次 GitHub issue/最新 release（P3 跟进用）
+
+设计约束：只读 token 用于拼 Authorization 头，绝不打印；不做任何账号启停/切换；单号单条幂等。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+HOME = Path(os.path.expanduser("~"))
+DATA = Path(os.environ.get("AG_DATA_DIR", HOME / ".antigravity_tools"))
+CFG = DATA / "gui_config.json"
+CATALOG = DATA / "official_models_live_cache.json"
+VERSION_FILE = HOME / ".local/antigravity-server/VERSION"
+STATE_DIR = Path(os.environ.get("SENTINEL_STATE_DIR", HOME / ".local/state/account-pool-sentinel"))
+LOG_FILE = Path(os.environ.get("SENTINEL_LOG", HOME / ".dsh/logs/forbidden-sentinel.log"))
+API_BASE = os.environ.get("AG_API_BASE", "http://127.0.0.1:8045")
+
+FAMILIES = ("claude", "gpt", "gemini", "o1", "o3", "o4", "imagen")
+PREFIX_RE = re.compile(r"^(gemini|claude|gpt|imagen|o[1-4])[-_.]", re.I)
+DEBRIS = [
+    (re.compile(r"-link$", re.I), "以 -link 结尾（ÜberProxy 403 页面元素 id）"),
+    (re.compile(r"columbo", re.I), "含 columbo（ÜberProxy 403 页面痕迹）"),
+    (re.compile(r"[<>\"'=\s]"), "含 HTML/空白字符（响应体残留）"),
+]
+AUTO_FIX_VERDICTS = {"family", "debris"}
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def api_key() -> str:
+    d = json.loads(CFG.read_text(encoding="utf-8"))
+    try:
+        return d["proxy"]["api_key"]
+    except KeyError:
+        raise SystemExit(f"[fatal] {CFG} 里没有 proxy.api_key，无法走本地 API")
+
+
+def api(path: str, method: str = "GET", body: dict | None = None, timeout: int = 30):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(
+        API_BASE + path,
+        data=data,
+        method=method,
+        headers={"Content-Type": "application/json", "Authorization": "Bearer " + api_key()},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        raw = r.read().decode() or "{}"
+    return json.loads(raw)
+
+
+def official_models() -> set[str]:
+    try:
+        d = json.loads(CATALOG.read_text(encoding="utf-8"))
+        return set((d.get("models") or {}).keys())
+    except Exception:
+        return set()
+
+
+def classify(entry: str, official: set[str]) -> tuple[str, str]:
+    e = (entry or "").strip()
+    low = e.lower()
+    if not e:
+        return "empty", "空串"
+    if low in FAMILIES:
+        return "family", "纯家族名 → 封死整个家族且永不自动解冻（上游 #4257 高危假锁）"
+    if e in official:
+        return "real", "官方模型目录内的真实模型（真 403，保留）"
+    for pat, why in DEBRIS:
+        if pat.search(e):
+            return "debris", why
+    if PREFIX_RE.match(low):
+        return "unknown-model", "像模型 id 但不在本机官方目录缓存，人工确认"
+    return "unknown", "无法归类，人工确认"
+
+
+def upstream_state(stale_hours: float, timeout: int = 20) -> dict | None:
+    last = STATE_DIR / "upstream.json"
+    if stale_hours > 0 and last.exists():
+        try:
+            prev = json.loads(last.read_text(encoding="utf-8"))
+            age_h = (time.time() - prev.get("_checked_at_unix", 0)) / 3600
+            if age_h < stale_hours:
+                return {**prev, "_cached": True}
+        except Exception:
+            pass
+    out: dict = {"_checked_at_unix": time.time(), "_checked_at": now_iso()}
+    try:
+        out["local_version"] = VERSION_FILE.read_text(encoding="utf-8").strip()
+    except Exception:
+        pass
+    for name, url, keys in (
+        ("issue_4257", "https://api.github.com/repos/lbjlaq/Antigravity-Manager/issues/4257",
+         ("state", "updated_at", "title")),
+        ("latest_release", "https://api.github.com/repos/lbjlaq/Antigravity-Manager/releases?per_page=1",
+         ("tag_name", "published_at", "prerelease")),
+    ):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "forbidden-sentinel/1"})
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                d = json.loads(r.read().decode())
+            if isinstance(d, list):          # /releases 返回数组：取最新一条（含 prerelease）
+                d = d[0] if d else {}
+            out[name] = {k: d.get(k) for k in keys}
+        except Exception as exc:
+            out[name] = {"error": str(exc)[:120]}
+    return out
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="号池 forbidden_models 假冻结哨兵")
+    ap.add_argument("--check", action="store_true", help="只报告，不改（默认行为，显式写明便于 cron 可读）")
+    ap.add_argument("--fix", action="store_true", help="清掉 family/debris 类假冻结（默认只报告）")
+    ap.add_argument("--fix-unknown", action="store_true", help="连 unknown/unknown-model 也清（危险，默认关）")
+    ap.add_argument("--json", action="store_true", help="输出 JSON 报告")
+    ap.add_argument("--quiet", action="store_true", help="只在有问题时输出")
+    ap.add_argument("--check-upstream-if-stale", type=float, default=0, metavar="HOURS")
+    ap.add_argument("--no-state", action="store_true", help="不写 state/日志（受限环境）")
+    args = ap.parse_args()
+
+    official = official_models()
+    try:
+        accounts = api("/api/accounts")["accounts"]
+    except Exception as exc:
+        print(f"[fatal] 读不到 {API_BASE}/api/accounts：{exc}", file=sys.stderr)
+        return 2
+
+    report = {
+        "kind": "forbidden-sentinel/1",
+        "generated_at": now_iso(),
+        "api": API_BASE,
+        "official_model_count": len(official),
+        "accounts": [],
+        "actions": [],
+        "summary": {"family": 0, "debris": 0, "real": 0, "unknown": 0, "unknown-model": 0, "accounts_needing_action": 0},
+    }
+
+    fix_verdicts = set(AUTO_FIX_VERDICTS)
+    if args.fix_unknown:
+        fix_verdicts |= {"unknown", "unknown-model"}
+
+    for acct in accounts:
+        entries = []
+        for raw in acct.get("forbidden_models") or []:
+            verdict, why = classify(raw, official)
+            entries.append({"model": raw, "verdict": verdict, "why": why})
+            report["summary"][verdict] = report["summary"].get(verdict, 0) + 1
+        needs = [e for e in entries if e["verdict"] in fix_verdicts]
+        if needs:
+            report["summary"]["accounts_needing_action"] += 1
+        report["accounts"].append({
+            "email": acct.get("email"),
+            "id": acct.get("id"),
+            "proxy_disabled": acct.get("proxy_disabled"),
+            "account_level_forbidden": bool((acct.get("quota") or {}).get("is_forbidden")),
+            "entries": entries,
+        })
+        if args.fix:
+            for e in needs:
+                try:
+                    api(f"/api/accounts/{acct['id']}/remove-forbidden-model", "POST", {"model": e["model"]})
+                    report["actions"].append({"email": acct.get("email"), "removed": e["model"], "verdict": e["verdict"], "ok": True})
+                except Exception as exc:
+                    report["actions"].append({"email": acct.get("email"), "removed": e["model"], "verdict": e["verdict"], "ok": False, "error": str(exc)[:160]})
+
+    # --fix 后回读校验
+    if args.fix and report["actions"]:
+        try:
+            after = {a.get("email"): a.get("forbidden_models") or [] for a in api("/api/accounts")["accounts"]}
+            report["verify"] = {
+                "remaining_auto_fixable": sum(
+                    1 for a in report["accounts"] for e in a["entries"]
+                    if e["verdict"] in fix_verdicts and e["model"] in (after.get(a["email"]) or [])
+                )
+            }
+        except Exception as exc:
+            report["verify"] = {"error": str(exc)[:160]}
+
+    if args.check_upstream_if_stale > 0:
+        up = upstream_state(args.check_upstream_if_stale)
+    elif args.json:
+        up = None
+    else:
+        up = None
+    if up:
+        report["upstream"] = up
+
+    bad = report["summary"]["accounts_needing_action"]
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        if not args.quiet or bad:
+            print(f"[forbidden-sentinel] {report['generated_at']}  accounts={len(accounts)}  official_models={len(official)}")
+            for a in report["accounts"]:
+                for e in a["entries"]:
+                    mark = {"family": "!!", "debris": "!!", "real": "  ", "unknown": "??"}.get(e["verdict"], "??")
+                    print(f"  {mark} {a['email']:<32} {e['verdict']:<13} {e['model']!r}  — {e['why']}")
+            if report["actions"]:
+                ok = sum(1 for x in report["actions"] if x.get("ok"))
+                print(f"  已清除 {ok}/{len(report['actions'])} 条假冻结")
+                v = report.get("verify") or {}
+                if "remaining_auto_fixable" in v:
+                    print(f"  回读校验：仍可自动清的条目 = {v['remaining_auto_fixable']}")
+            if up:
+                print(f"  upstream: {json.dumps(up, ensure_ascii=False)[:260]}")
+            if not bad:
+                print("  ✓ 无需处理")
+
+    if not args.no_state:
+        try:
+            STATE_DIR.mkdir(parents=True, exist_ok=True)
+            (STATE_DIR / "last.json").write_text(json.dumps(report, ensure_ascii=False, indent=1), encoding="utf-8")
+            if up:
+                (STATE_DIR / "upstream.json").write_text(json.dumps(up, ensure_ascii=False, indent=1), encoding="utf-8")
+            LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+            with LOG_FILE.open("a", encoding="utf-8") as fh:
+                fh.write(f"{now_iso()} need_action={bad} actions={len(report['actions'])} "
+                         f"family={report['summary']['family']} debris={report['summary']['debris']}\n")
+        except Exception as exc:
+            print(f"[warn] state/log 写入失败（不影响判定）：{exc}", file=sys.stderr)
+
+    if report["actions"] and any(not x.get("ok") for x in report["actions"]):
+        return 2
+    if args.fix:
+        left = (report.get("verify") or {}).get("remaining_auto_fixable", 0)
+        return 0 if left == 0 else 1
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

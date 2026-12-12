@@ -1,0 +1,440 @@
+# -*- coding: utf-8 -*-
+"""Configuration, path resolution, user policy filtering, redaction, state I/O, and locking."""
+
+from contextlib import contextmanager
+import datetime as _dt
+import errno
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import sys
+import time
+
+SCOPE = (
+    "https://www.googleapis.com/auth/userinfo.email openid "
+    "https://www.googleapis.com/auth/cloud-platform "
+    "https://www.googleapis.com/auth/userinfo.profile"
+)
+
+STALE_SECONDS = 12 * 3600
+MIN_SWITCH_INTERVAL_THRESHOLD = 60
+MIN_SWITCH_INTERVAL_ERROR = 15
+DEFAULT_QUARANTINE_SECONDS = 1800
+MIN_QUARANTINE_SECONDS = 300
+MAX_QUARANTINE_SECONDS = 8 * 86400
+LOG_MAX_BYTES = 2 * 1024 * 1024
+LOG_MAX_BACKUPS = 3
+DEFAULT_MANUAL_PIN_TTL_SECONDS = 7200
+
+DEFAULT_GEMINI_STAIR_THRESHOLDS = (0.20, 0.10, 0.05, 0.00)
+STAIR_BURN_THROUGH_SECONDS = 7200
+STAIR_MIN_DELTA = 0.03
+STAIR_DEBOUNCE_SECONDS = MIN_QUARANTINE_SECONDS
+STAIR_RECOVERY_RESET_ADVANCE_SECONDS = 600
+STAIR_RECOVERY_EFF_JUMP = 0.15
+# 目标号安全下限（2026-12-11 事故修复）：T0% 阶梯允许 eff 仅 0.001 的号成为切换目标，
+# 结果切进一个“即将枯死”的号后额度立刻归零，守护只能干等重置（实测干等 61 分钟）。
+# 任何切换目标都必须严格高于 max(阶梯下限, 本安全下限)，否则宁可 HOLD 并记 pool_exhausted。
+# 2026-12-11 用户裁决：下限取 5%（2% 只够跑一轮，5% 才留得住一次完整改稿）。
+SAFE_TARGET_FLOOR = float(os.environ.get("AGY_SAFE_TARGET_FLOOR", "0.05"))
+
+_REDACT_RE = re.compile(
+    r"(ya29\.[A-Za-z0-9._-]+|1//[A-Za-z0-9._-]+|eyJ[A-Za-z0-9._-]+|"
+    r"Bearer\s+\S+|#t=\S+|token[\"=: ]+\S+|secret[\"=: ]+\S+|password[\"=: ]+\S+)",
+    re.I,
+)
+_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+
+DEFAULT_CIRCUIT_BREAKER = {
+    "l1_window_seconds": 600,
+    "l1_max_switches": 3,
+    "l1_cooldown_seconds": 1800,
+    "l2_window_seconds": 600,
+    "l2_invalid_grant_accounts": 2,
+    "l2_freeze_seconds": 7200,
+}
+
+DEFAULT_ACP_RELOAD = {
+    "enabled": True,
+    "command": "",
+    "idle_seconds": 45,
+    "max_idle_kills_per_run": 2,
+}
+
+
+def account_alias(email):
+    if not email or not isinstance(email, str):
+        return ""
+    clean = email.strip().lower()
+    if not clean:
+        return ""
+    return "acct-" + hashlib.sha256(clean.encode("utf-8")).hexdigest()[:8]
+
+
+def _env_path(primary, secondary, default):
+    raw = os.environ.get(primary) or os.environ.get(secondary) or default
+    return os.path.expanduser(raw) if raw else ""
+
+
+def get_paths():
+    home = os.path.expanduser("~")
+    is_darwin = sys.platform == "darwin"
+    tools_dir = _env_path("AGY_FOLLOW_TOOLS_DIR", "TOOLS_DIR", os.path.join(home, ".antigravity_tools"))
+    gemini_dir = _env_path("AGY_FOLLOW_GEMINI_DIR", "GEMINI_DIR", os.path.join(home, ".gemini"))
+    cli_dir = os.path.join(gemini_dir, "antigravity-cli")
+    cache_dir = os.path.join(cli_dir, "cache")
+    config_default = os.path.join(home, ".config", "agy-account-follow", "config.json")
+    default_ls_log = (
+        os.path.join(home, "Library", "Logs", "Antigravity", "language_server.log")
+        if is_darwin
+        else ""
+    )
+    if is_darwin:
+        default_log_path = os.path.join(home, "Library", "Logs", "agy-account-follow.log")
+    else:
+        state_home = os.path.expanduser(os.environ.get("XDG_STATE_HOME") or os.path.join(home, ".local", "state"))
+        default_log_path = os.path.join(state_home, "agy-account-follow", "agy-account-follow.log")
+    return {
+        "HOME": home,
+        "TOOLS_DIR": tools_dir,
+        "ACCOUNTS_INDEX": os.path.join(tools_dir, "accounts.json"),
+        "ACCOUNTS_DIR": os.path.join(tools_dir, "accounts"),
+        "GEMINI_DIR": gemini_dir,
+        "CLI_DIR": cli_dir,
+        "OAUTH_CREDS": os.path.join(gemini_dir, "oauth_creds.json"),
+        "GOOGLE_ACCOUNTS": os.path.join(gemini_dir, "google_accounts.json"),
+        "CLI_TOKEN": os.path.join(cli_dir, "antigravity-oauth-token"),
+        "ANTIGRAVITY_TOKEN": os.path.join(gemini_dir, "antigravity", "antigravity-oauth-token"),
+        "JETSKI_TOKEN": os.path.join(gemini_dir, "jetski-standalone-oauth-token"),
+        "HUB_RELOAD": os.path.join(cache_dir, "agy-swap-hub-reload"),
+        "DESKTOP_LS_LOG": _env_path("AGY_DESKTOP_LS_LOG", "DESKTOP_LS_LOG", default_ls_log),
+        "CLI_LOG_DIR": _env_path("AGY_CLI_LOG_DIR", "CLI_LOG_DIR", os.path.join(cli_dir, "log")),
+        "LOG_PATH": _env_path("AGY_FOLLOW_LOG_PATH", "LOG_PATH", default_log_path),
+        "AT_BIN": _env_path("AGY_AT_BIN", "AT_BIN", os.path.join(home, ".local", "bin", "antigravity-tools")),
+        "LOCK_PATH": _env_path("AGY_LOCK_PATH", "LOCK_PATH", os.path.join(cache_dir, "agy-follow.lock")),
+        "STATE_PATH": _env_path("AGY_STATE_PATH", "STATE_PATH", os.path.join(cache_dir, "agy-follow-state.json")),
+        "CONFIG_PATH": _env_path("AGY_FOLLOW_CONFIG", "AGY_CONFIG_PATH", config_default),
+    }
+
+
+def load_user_config():
+    cfg_path = get_paths()["CONFIG_PATH"]
+    primary = read_json(cfg_path)
+    primary = primary if isinstance(primary, dict) else {}
+    # Companion settings.json in the same directory acts as a lower-precedence base layer
+    # when primary config.json is not explicitly overridden by env or lacks runtime keys.
+    base_path = os.path.join(os.path.dirname(cfg_path), "settings.json")
+    base = read_json(base_path) if os.path.basename(cfg_path) == "config.json" else None
+    if not isinstance(base, dict) or not base:
+        return primary
+    merged = dict(base)
+    merged.update(primary)
+    if base.get("extra_logs") and primary.get("extra_logs"):
+        combined = []
+        seen = set()
+        for item in _split_extra_raw(primary.get("extra_logs")) + _split_extra_raw(base.get("extra_logs")):
+            if item not in seen:
+                seen.add(item)
+                combined.append(item)
+        merged["extra_logs"] = combined
+    return merged
+
+
+def get_effective_policy(user_cfg=None):
+    cfg = user_cfg if isinstance(user_cfg, dict) else load_user_config()
+    paths = get_paths()
+
+    raw_group = cfg.get("group")
+    group = raw_group.strip() if isinstance(raw_group, str) and raw_group.strip() else "gemini"
+
+    try:
+        threshold = float(cfg["threshold"]) if cfg.get("threshold") is not None else 0.15
+    except (TypeError, ValueError):
+        threshold = 0.15
+
+    raw_stairs = cfg.get("stair_thresholds")
+    if isinstance(raw_stairs, (list, tuple)):
+        stair_thresholds = ",".join(str(x) for x in raw_stairs)
+    elif isinstance(raw_stairs, str) and raw_stairs.strip():
+        stair_thresholds = raw_stairs.strip()
+    else:
+        stair_thresholds = ",".join("%.2f" % x for x in DEFAULT_GEMINI_STAIR_THRESHOLDS)
+
+    try:
+        burn_through_seconds = (
+            int(cfg["burn_through_seconds"])
+            if cfg.get("burn_through_seconds") is not None
+            else STAIR_BURN_THROUGH_SECONDS
+        )
+    except (TypeError, ValueError):
+        burn_through_seconds = STAIR_BURN_THROUGH_SECONDS
+
+    cb = dict(DEFAULT_CIRCUIT_BREAKER)
+    raw_cb = cfg.get("circuit_breaker")
+    if isinstance(raw_cb, dict):
+        for k in cb:
+            if raw_cb.get(k) is not None:
+                try:
+                    cb[k] = int(raw_cb[k])
+                except (TypeError, ValueError):
+                    pass
+
+    acp_reload = dict(DEFAULT_ACP_RELOAD)
+    acp_reload["command"] = os.path.join(paths["HOME"], ".local", "bin", "agy-acp-reload")
+    raw_reload = cfg.get("acp_reload")
+    if isinstance(raw_reload, dict):
+        if "enabled" in raw_reload:
+            acp_reload["enabled"] = bool(raw_reload["enabled"])
+        if isinstance(raw_reload.get("command"), str) and raw_reload["command"].strip():
+            acp_reload["command"] = os.path.expanduser(raw_reload["command"].strip())
+        for k in ("idle_seconds", "max_idle_kills_per_run"):
+            if raw_reload.get(k) is not None:
+                try:
+                    acp_reload[k] = int(raw_reload[k])
+                except (TypeError, ValueError):
+                    pass
+
+    alert_command = os.environ.get("AGY_FOLLOW_ALERT_CMD") or ""
+    if not alert_command and isinstance(cfg.get("alert_command"), str):
+        alert_command = cfg["alert_command"].strip()
+
+    return {
+        "group": group,
+        "threshold": threshold,
+        "stair_thresholds": stair_thresholds,
+        "burn_through_seconds": burn_through_seconds,
+        "extra_logs": get_extra_log_patterns(),
+        "circuit_breaker": cb,
+        "acp_reload": acp_reload,
+        "alert_command": alert_command,
+    }
+
+
+def _split_extra_raw(raw):
+    if not raw:
+        return []
+    if isinstance(raw, str):
+        return [p for p in re.split(r"[,%s]+" % re.escape(os.pathsep), raw) if p and p.strip()]
+    if isinstance(raw, (list, tuple, set)):
+        return [p for p in raw if isinstance(p, str) and p.strip()]
+    return []
+
+
+def get_extra_log_patterns(cli_extra_logs=None):
+    raw_items = []
+    if cli_extra_logs:
+        for item in cli_extra_logs:
+            if isinstance(item, str) and item.strip():
+                raw_items.append(item)
+    raw_items.extend(_split_extra_raw(os.environ.get("AGY_EXTRA_LOGS")))
+    raw_items.extend(_split_extra_raw(load_user_config().get("extra_logs")))
+
+    out = []
+    seen = set()
+    for item in raw_items:
+        expanded = os.path.expanduser(item.strip())
+        if not expanded or expanded in seen:
+            continue
+        seen.add(expanded)
+        out.append(expanded)
+    return out
+
+
+def _norm_email_set(items):
+    out = set()
+    if isinstance(items, str):
+        items = items.split(",")
+    if isinstance(items, (list, tuple, set)):
+        for x in items:
+            if isinstance(x, str) and x.strip():
+                out.add(x.strip().lower())
+    return out
+
+
+def is_account_allowed(email):
+    if not email:
+        return False
+    e = email.strip().lower()
+    user_cfg = load_user_config()
+
+    excluded = _norm_email_set(user_cfg.get("excluded_accounts"))
+    excluded |= _norm_email_set(os.environ.get("AGY_EXCLUDED_ACCOUNTS"))
+    if e in excluded:
+        return False
+
+    env_allowed = _norm_email_set(os.environ.get("AGY_ALLOWED_ACCOUNTS"))
+    if env_allowed:
+        return e in env_allowed
+
+    cfg_allowed = _norm_email_set(user_cfg.get("allowed_accounts"))
+    if cfg_allowed:
+        return e in cfg_allowed
+
+    return True
+
+
+def redact_text(text):
+    if not text:
+        return ""
+    out = _REDACT_RE.sub("<REDACTED>", str(text))
+    out = _EMAIL_RE.sub(lambda m: account_alias(m.group(0)), out)
+    return out
+
+
+def _rotate_log_if_needed(log_path):
+    raw_max = os.environ.get("AGY_FOLLOW_LOG_MAX_BYTES") or os.environ.get("AGY_LOG_MAX_BYTES")
+    try:
+        max_bytes = int(raw_max) if raw_max else LOG_MAX_BYTES
+    except ValueError:
+        max_bytes = LOG_MAX_BYTES
+    if max_bytes <= 0:
+        return
+    raw_backups = os.environ.get("AGY_FOLLOW_LOG_BACKUPS") or os.environ.get("AGY_LOG_BACKUPS")
+    try:
+        backups = max(1, min(10, int(raw_backups))) if raw_backups else LOG_MAX_BACKUPS
+    except ValueError:
+        backups = LOG_MAX_BACKUPS
+    try:
+        if os.path.exists(log_path) and os.path.getsize(log_path) >= max_bytes:
+            for idx in range(backups - 1, 0, -1):
+                src = "%s.%d" % (log_path, idx)
+                dst = "%s.%d" % (log_path, idx + 1)
+                if os.path.exists(src):
+                    os.replace(src, dst)
+            os.replace(log_path, log_path + ".1")
+    except OSError:
+        pass
+
+
+def emit_failure_alert(title, message, no_notify=False):
+    """Emit a cross-platform failure alert (redacted log + optional alert command / macOS notify)."""
+    safe_title = redact_text(title)
+    safe_msg = redact_text(message)
+    log("ALERT [%s] %s" % (safe_title, safe_msg))
+
+    raw_cmd = os.environ.get("AGY_FOLLOW_ALERT_CMD")
+    if not raw_cmd:
+        cfg_cmd = load_user_config().get("alert_command")
+        raw_cmd = cfg_cmd if isinstance(cfg_cmd, str) else ""
+    alert_cmd = raw_cmd.strip() if isinstance(raw_cmd, str) else ""
+    if alert_cmd:
+        import subprocess
+        env = dict(os.environ)
+        env["AGY_ALERT_TITLE"] = safe_title
+        env["AGY_ALERT_MESSAGE"] = safe_msg
+        try:
+            subprocess.run(
+                ["/bin/sh", "-c", alert_cmd],
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+                check=False,
+            )
+        except Exception:
+            pass
+
+    if not no_notify and sys.platform == "darwin" and os.environ.get("AGY_NO_NOTIFY") != "1":
+        try:
+            from .switcher import notify_macos
+            notify_macos(safe_title, safe_msg)
+        except Exception:
+            pass
+
+
+def log(msg):
+    paths = get_paths()
+    stamp = _dt.datetime.now().astimezone().strftime("%Y-%m-%dT%H:%M:%S%z")
+    line = "%s %s" % (stamp, redact_text(msg))
+    try:
+        os.makedirs(os.path.dirname(paths["LOG_PATH"]), exist_ok=True)
+        _rotate_log_if_needed(paths["LOG_PATH"])
+        with open(paths["LOG_PATH"], "a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+    except OSError:
+        pass
+    if os.environ.get("AGY_FOLLOW_QUIET") != "1":
+        print(line, file=sys.stderr)
+
+
+def read_json(path):
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return None
+
+
+def atomic_write_json(path, payload, mode=0o600):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = "%s.tmp-agyfollow-%d" % (path, os.getpid())
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, ensure_ascii=False)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def backup_file(path, keep=5):
+    if not os.path.exists(path):
+        return None
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    dst = "%s.bak-agyfollow-%s" % (path, stamp)
+    try:
+        shutil.copy2(path, dst)
+        os.chmod(dst, 0o600)
+    except OSError:
+        return None
+    base = os.path.basename(path)
+    cands = sorted(
+        (n for n in os.listdir(os.path.dirname(path)) if n.startswith(base + ".bak-agyfollow-")),
+        reverse=True,
+    )
+    for old in cands[keep:]:
+        try:
+            os.remove(os.path.join(os.path.dirname(path), old))
+        except OSError:
+            pass
+    return dst
+
+
+def load_state():
+    data = read_json(get_paths()["STATE_PATH"])
+    return data if isinstance(data, dict) else {}
+
+
+def save_state(state):
+    try:
+        atomic_write_json(get_paths()["STATE_PATH"], state)
+    except OSError:
+        pass
+
+
+@contextmanager
+def acquire_lock(nonblocking=False):
+    lock_path = get_paths()["LOCK_PATH"]
+    os.makedirs(os.path.dirname(lock_path), exist_ok=True)
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    flags = fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0)
+    locked = False
+    try:
+        try:
+            fcntl.flock(fd, flags)
+            locked = True
+        except OSError as exc:
+            if nonblocking and exc.errno in (errno.EACCES, errno.EAGAIN):
+                yield False
+                return
+            raise
+        yield True
+    finally:
+        if locked:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(fd)
