@@ -809,10 +809,22 @@ def reconcile_cooldowns(state, accounts_by_email, group, threshold, now=None, to
     return healed
 
 
+def _is_consuming_quota(score):
+    """True when non-projected quota is already partially consumed (< 100%) so reset will expire unused balance."""
+    if not score or not score.get("known") or score.get("projected_reset"):
+        return False
+    for key in ("effective_frac", "w5h_frac", "weekly_frac"):
+        val = score.get(key)
+        if val is not None and val < 1.0 - 1e-9:
+            return True
+    return False
+
+
 def pick_healthy(threshold, exclude_email=None, now=None, group="gemini", cooldowns=None, allow_fallback=False):
     now = now if now is not None else time.time()
     cds = cooldowns if isinstance(cooldowns, dict) else {}
     excl = (exclude_email or "").strip().lower()
+    norm_group = normalize_group(group)
     safe_floor = max(float(threshold or 0.0), float(SAFE_TARGET_FLOOR))
     table = []
     for acct in list_accounts():
@@ -833,6 +845,8 @@ def pick_healthy(threshold, exclude_email=None, now=None, group="gemini", cooldo
         q_left = quarantine_left(cds, acct.get("email"), now, group=group)
         quarantined = 1 if (q_left > 0 or _is_reset_waiting(s)) else 0
         if not s["known"]:
+            if norm_group == "gemini":
+                return (quarantined, 2, 1, 1, 1, 10**12, 0.0, 0.0, 0)
             return (quarantined, 2, 1, 1, 1, 0.0, 0.0, 0)
         below = 0 if _above_threshold(s["effective_frac"], threshold) else 1
         fresh = 0 if not s["stale"] else 1
@@ -841,6 +855,16 @@ def pick_healthy(threshold, exclude_email=None, now=None, group="gemini", cooldo
         eff = s["effective_frac"] if s["effective_frac"] is not None else 0.0
         w5 = s["weekly_5h"] if s["weekly_5h"] is not None else 0.0
         r_left = int(s.get("reset_left_s") or 0)
+        if norm_group == "gemini":
+            bn_left = int(s.get("bottleneck_reset_left_s") or r_left or 0)
+            consuming_fast = 0 if (
+                below == 0
+                and bn_left > 0
+                and _is_consuming_quota(s)
+                and (s.get("active_weekly_ready") or s.get("bottleneck_window") in ("5h", "model"))
+            ) else 1
+            imminent_key = bn_left if consuming_fast == 0 else 10**12
+            return (quarantined, below, fresh, projected, consuming_fast, imminent_key, -eff, -w5, r_left)
         return (quarantined, below, fresh, projected, active_weekly_rank, -eff, -w5, r_left)
 
     table.sort(key=rank)
@@ -977,12 +1001,12 @@ def _safe_stage_idx(val, num_stairs):
 
 
 def is_burn_through(score, burn_through_seconds=STAIR_BURN_THROUGH_SECONDS):
-    if not score or not score.get("known"):
+    if not _is_consuming_quota(score):
         return False
     eff = score.get("effective_frac")
     if eff is None or float(eff) <= 0.0 or score.get("zero_models"):
         return False
-    if score.get("bottleneck_window") not in ("5h", "weekly"):
+    if score.get("bottleneck_window") not in ("5h", "weekly", "model"):
         return False
     left_s = int(score.get("bottleneck_reset_left_s") or 0)
     return 0 < left_s <= int(burn_through_seconds)
@@ -1143,11 +1167,13 @@ def pick_healthy_stair(
     active_eff=None,
     require_upgrade=False,
     min_delta=STAIR_MIN_DELTA,
+    active_reset_left_s=None,
 ):
     now = now if now is not None else time.time()
     cds = cooldowns if isinstance(cooldowns, dict) else {}
     excl = (exclude_email or "").strip().lower()
     top_floor = float(stairs[0])
+    min_floor = float(stairs[-1])
     table = []
     for acct in list_accounts():
         if not usable(acct):
@@ -1171,16 +1197,16 @@ def pick_healthy_stair(
             return False
         return True
 
-    def _stair_rank(item, tier_floor):
-        acct, s = item
+    def _stair_rank(item, _tier_floor=None):
+        _acct, s = item
         fresh = 0 if not s["stale"] else 1
         projected = 1 if s.get("projected_reset") else 0
-        awr = 0 if _tier_active_weekly_ready(s, tier_floor, now) else 1
-        bn_left = int(s.get("bottleneck_reset_left_s") or 0)
+        bn_left = int(s.get("bottleneck_reset_left_s") or s.get("reset_left_s") or 0)
+        consuming = 0 if (_is_consuming_quota(s) and bn_left > 0) else 1
         imminent_key = bn_left if bn_left > 0 else 10**12
         eff = s["effective_frac"] if s["effective_frac"] is not None else 0.0
         w5 = s["weekly_5h"] if s["weekly_5h"] is not None else 0.0
-        return (fresh, projected, awr, imminent_key, -eff, -w5)
+        return (fresh, projected, consuming, imminent_key, -eff, -w5)
 
     def _table_rank(item):
         acct, s = item
@@ -1188,11 +1214,9 @@ def pick_healthy_stair(
         q_left = quarantine_left(cds, em, now, group=group)
         quarantined = 1 if q_left > 0 else 0
         if not s.get("known"):
-            return (quarantined, len(stairs) + 1, 1, 1, 1, 10**12, 0.0, 0.0)
-        t_idx = tier_index_for_eff(s.get("effective_frac"), stairs)
-        t_floor = stairs[min(t_idx, len(stairs) - 1)]
-        rk = _stair_rank(item, t_floor)
-        return (quarantined, t_idx) + rk
+            return (quarantined, 1, 1, 1, 1, 10**12, 0.0, 0.0)
+        elig_floor = 0 if _eligible_for_tier(acct, s, min_floor) else 1
+        return (quarantined, elig_floor) + _stair_rank(item)
 
     table.sort(key=_table_rank)
 
@@ -1203,24 +1227,36 @@ def pick_healthy_stair(
             break
 
     active_tier_idx = tier_index_for_eff(active_eff, stairs) if (require_upgrade and active_eff is not None) else None
-    for tier_floor in stairs:
-        candidates = []
-        for acct, s in table:
-            em = (acct.get("email") or "").lower()
-            if excl and em == excl:
+    active_bn_left = int(active_reset_left_s or 0)
+    candidates = []
+    for acct, s in table:
+        em = (acct.get("email") or "").lower()
+        if excl and em == excl:
+            continue
+        if not _eligible_for_tier(acct, s, min_floor):
+            continue
+        if require_upgrade and active_eff is not None:
+            eff = s.get("effective_frac")
+            cand_tier_idx = tier_index_for_eff(eff, stairs)
+            cand_bn_left = int(s.get("bottleneck_reset_left_s") or s.get("reset_left_s") or 0)
+            faster_reset = bool(
+                _is_consuming_quota(s)
+                and cand_bn_left > 0
+                and (active_bn_left <= 0 or (cand_bn_left + 600) < active_bn_left)
+            )
+            if not (
+                (cand_tier_idx < active_tier_idx)
+                or ((eff - active_eff) >= float(min_delta) - 1e-9)
+                or faster_reset
+            ):
                 continue
-            if not _eligible_for_tier(acct, s, tier_floor):
-                continue
-            if require_upgrade and active_eff is not None:
-                eff = s.get("effective_frac")
-                cand_tier_idx = tier_index_for_eff(eff, stairs)
-                if not ((cand_tier_idx < active_tier_idx) or ((eff - active_eff) >= float(min_delta) - 1e-9)):
-                    continue
-            candidates.append((acct, s))
-        if candidates:
-            candidates.sort(key=lambda item: _stair_rank(item, tier_floor))
-            picked_acct, picked_score = candidates[0]
-            return picked_acct, picked_score, table, pool_tier_floor, float(tier_floor)
+        candidates.append((acct, s))
+
+    if candidates:
+        candidates.sort(key=_stair_rank)
+        picked_acct, picked_score = candidates[0]
+        picked_t_idx = min(tier_index_for_eff(picked_score.get("effective_frac"), stairs), len(stairs) - 1)
+        return picked_acct, picked_score, table, pool_tier_floor, float(stairs[picked_t_idx])
 
     return None, None, table, pool_tier_floor, None
 

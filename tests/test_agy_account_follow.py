@@ -2027,6 +2027,125 @@ class TestAgyAccountPool(unittest.TestCase):
         st_l1 = engine.evaluate_pool_once(args_cli, state_l1, now=now + 200, dry_run=False)
         self.assertEqual(st_l1["decision"], "circuit_breaker_l1_hold")
 
+    def test_44_gemini_global_imminent_reset_priority_across_tiers(self):
+        now = int(time.time())
+        stairs = (0.20, 0.10, 0.05, 0.00)
+
+        def _mk(aid, email, w5h, weekly, h5_off_s, wk_off_s):
+            a = _acct_payload(aid, email, w5h=w5h, weekly=weekly, gem_pct=int(round(min(w5h, weekly) * 100)), now=now)
+            wk_iso = _dt.datetime.fromtimestamp(now + wk_off_s, tz=_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            h5_iso = _dt.datetime.fromtimestamp(now + h5_off_s, tz=_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            a["quota"]["quota_groups"][0]["buckets"][0]["reset_time"] = wk_iso
+            a["quota"]["quota_groups"][0]["buckets"][1]["reset_time"] = h5_iso
+            bn_iso = wk_iso if weekly < w5h - 1e-9 else h5_iso
+            for m in a["quota"]["models"]:
+                if "gemini" in m["name"] and "argon" not in m["name"]:
+                    m["reset_time"] = bn_iso
+            return a
+
+        # 1) Cross-tier: T5% (9%, 2h) beats T20% (25%, 4d), untouched 100% (even with 20m dummy 5h), and dying 4% (10m)
+        a_dying = _mk("id-dying", "dying@example.com", 0.04, 0.80, 600, 4 * 86400)
+        a_untouched = _mk("id-full", "full@example.com", 1.0, 1.0, 1200, 5 * 86400)
+        a_t5_fast = _mk("id-t5", "t5fast@example.com", 0.09, 0.70, 7200, 4 * 86400)
+        a_t20_slow = _mk("id-t20", "t20slow@example.com", 0.80, 0.25, 14400, 4 * 86400)
+        self._write_custom_pool([a_dying, a_untouched, a_t5_fast, a_t20_slow])
+
+        picked, _, _, pool_tier, picked_tier = quota.pick_healthy_stair(stairs, now=now)
+        self.assertIsNotNone(picked)
+        self.assertEqual(picked["email"], "t5fast@example.com")
+        self.assertEqual(pool_tier, 0.20)
+        self.assertEqual(picked_tier, 0.05)
+
+        # 2) 5h=15% with weekly=100% (30m reset) beats weekly=60% (4d reset)
+        a_5h_wk100 = _mk("id-5h", "fiveh@example.com", 0.15, 1.0, 1800, 6 * 86400)
+        a_wk60 = _mk("id-wk", "wk60@example.com", 0.90, 0.60, 14400, 4 * 86400)
+        self._write_custom_pool([a_untouched, a_5h_wk100, a_wk60])
+        picked2, _, _, _, _ = quota.pick_healthy_stair(stairs, now=now)
+        self.assertEqual(picked2["email"], "fiveh@example.com")
+
+        # 3) require_upgrade step-out from 14% (4d) still selects 9% (2h) because it resets meaningfully sooner
+        self._write_custom_pool([a_t5_fast, a_t20_slow])
+        picked3, _, _, _, _ = quota.pick_healthy_stair(
+            stairs,
+            now=now,
+            active_eff=0.14,
+            require_upgrade=True,
+            active_reset_left_s=4 * 86400,
+        )
+        self.assertEqual(picked3["email"], "t5fast@example.com")
+
+        # 4) Healthy active T5% (9%, 2h30m, non-burn-through) stays pool_keep when T20% (50%, 4d) enters
+        a_t5_3h = _mk("id-t5b", "t5threeh@example.com", 0.09, 0.70, 9000, 4 * 86400)
+        a_t20_50 = _mk("id-t20b", "t20fifty@example.com", 0.90, 0.50, 14400, 4 * 86400)
+        self._write_custom_pool([a_t5_3h, a_t20_50], desktop_id="id-t5b")
+        switcher.sync_cli_only(a_t5_3h, no_reload=True, sync_cursor_flag=False, force=True)
+        args_cli = self._args(cli_only=True, stair_thresholds="0.20,0.10,0.05,0.00")
+        st_keep = engine.evaluate_pool_once(
+            args_cli,
+            {"gemini_stages": {"t5threeh@example.com": {"stage_idx": 2, "floor": 0.05, "reset_ts": now + 9000, "last_eff": 0.12, "updated_at": now - 600}}},
+            now=now,
+            dry_run=False,
+        )
+        self.assertEqual(st_keep["decision"], "pool_keep")
+        self.assertEqual(st_keep["target_account"], "t5threeh@example.com")
+
+        # 5) --rotate --group gemini --threshold 0.20 selects cross-tier fastest-resetting account (t5fast 9% 2h over t20fifty 50% 4d)
+        self._write_custom_pool([a_t5_fast, a_t20_50, a_wk60], desktop_id="id-wk")
+        switcher.sync_cli_only(a_wk60, no_reload=True, sync_cursor_flag=False, force=True)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = engine.main(["--rotate", "--cli-only", "--group", "gemini", "--threshold", "0.20", "--no-notify", "--json"])
+        self.assertEqual(rc, 0)
+        res = json.loads(buf.getvalue().strip())
+        self.assertEqual(res["to_account"], "t5fast@example.com")
+
+        # 6) Non-stair pick_healthy(..., group="gemini") also prefers faster-resetting account
+        a_25_1h = _mk("id-25", "fast25@example.com", 0.25, 0.80, 3600, 4 * 86400)
+        self._write_custom_pool([a_t20_50, a_25_1h])
+        picked_ns, _, _ = quota.pick_healthy(0.15, now=now, group="gemini")
+        self.assertEqual(picked_ns["email"], "fast25@example.com")
+
+    def test_45_burn_through_allows_model_bottleneck_and_blocks_untouched_or_projected(self):
+        now = int(time.time())
+        args = self._args(cli_only=True, stair_thresholds="0.20,0.10,0.05,0.00", burn_through_seconds=7200)
+
+        # Model percentage rounding (6% < 6.48% 5h bucket) marks bottleneck_window="model"
+        a_model_round = _acct_payload("id-m", "mround@example.com", w5h=0.0648, weekly=0.80, gem_pct=6, now=now)
+        h5_iso = _dt.datetime.fromtimestamp(now + 3600, tz=_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        wk_iso = _dt.datetime.fromtimestamp(now + 4 * 86400, tz=_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        a_model_round["quota"]["quota_groups"][0]["buckets"][0]["reset_time"] = wk_iso
+        a_model_round["quota"]["quota_groups"][0]["buckets"][1]["reset_time"] = h5_iso
+        for m in a_model_round["quota"]["models"]:
+            if "gemini" in m["name"] and "argon" not in m["name"]:
+                m["reset_time"] = h5_iso
+
+        s_round = quota.quota_score(a_model_round, now=now, group="gemini", threshold=0.20)
+        self.assertEqual(s_round["bottleneck_window"], "model")
+        self.assertTrue(quota.is_burn_through(s_round, burn_through_seconds=7200))
+
+        # Stays pool_keep at 6% with T10% stage when model bottleneck resets in 1h
+        a_backup = _acct_payload("id-b", "backup@example.com", w5h=0.90, weekly=0.90, gem_pct=90, now=now)
+        self._write_custom_pool([a_model_round, a_backup], desktop_id="id-m")
+        switcher.sync_cli_only(a_model_round, no_reload=True, sync_cursor_flag=False, force=True)
+        st = engine.evaluate_pool_once(
+            args,
+            {"gemini_stages": {"mround@example.com": {"stage_idx": 1, "floor": 0.10, "reset_ts": now + 3600, "last_eff": 0.12, "updated_at": now - 600}}},
+            now=now,
+            dry_run=False,
+        )
+        self.assertEqual(st["decision"], "pool_keep")
+        self.assertTrue(st["active_stage"]["burn_through"])
+        self.assertEqual(st["active_stage"]["floor"], 0.0)
+
+        # Untouched 100% account or projected_reset=True must NOT trigger burn_through
+        a_full = _acct_payload("id-full", "full@example.com", w5h=1.0, weekly=1.0, gem_pct=100, now=now)
+        a_full["quota"]["quota_groups"][0]["buckets"][1]["reset_time"] = h5_iso
+        s_full = quota.quota_score(a_full, now=now, group="gemini", threshold=0.20)
+        self.assertFalse(quota.is_burn_through(s_full, burn_through_seconds=7200))
+
+        s_proj = dict(s_round, projected_reset=True)
+        self.assertFalse(quota.is_burn_through(s_proj, burn_through_seconds=7200))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -11,6 +11,7 @@ from .config import (
     MIN_QUARANTINE_SECONDS,
     MIN_SWITCH_INTERVAL_ERROR,
     MIN_SWITCH_INTERVAL_THRESHOLD,
+    SAFE_TARGET_FLOOR,
     STAIR_BURN_THROUGH_SECONDS,
     STAIR_DEBOUNCE_SECONDS,
     STAIR_MIN_DELTA,
@@ -41,6 +42,7 @@ from .monitor import (
     scan_logs_for_quota_errors,
 )
 from .quota import (
+    _is_consuming_quota,
     advance_gemini_stage,
     align_gemini_stage_on_enter,
     describe_table,
@@ -878,6 +880,7 @@ def evaluate_pool_once(
                         and (not is_zero_depleted)
                         and (a_below or a_stair_upgrade)
                     )
+                    active_bn_left = int(active_score.get("bottleneck_reset_left_s") or active_score.get("reset_left_s") or 0)
                     picked, picked_score, _, _, _picked_tier_floor = pick_healthy_stair(
                         stairs,
                         exclude_email=active_email,
@@ -887,14 +890,29 @@ def evaluate_pool_once(
                         active_eff=a_eff,
                         require_upgrade=is_stair_step,
                         min_delta=STAIR_MIN_DELTA,
+                        active_reset_left_s=active_bn_left,
                     )
-                    if a_stair_upgrade and (
-                        picked is None
-                        or _picked_tier_floor is None
-                        or active_tier_floor is None
-                        or float(_picked_tier_floor) <= active_tier_floor + 1e-12
-                    ):
-                        picked = None
+                    if a_stair_upgrade:
+                        picked_bn_left = int((picked_score or {}).get("bottleneck_reset_left_s") or (picked_score or {}).get("reset_left_s") or 0) if picked_score else 0
+                        slower_reset_upgrade = bool(
+                            a_eff is not None
+                            and a_eff > float(SAFE_TARGET_FLOOR) + 1e-12
+                            and _is_consuming_quota(active_score)
+                            and active_bn_left > 0
+                            and (
+                                not _is_consuming_quota(picked_score)
+                                or picked_bn_left <= 0
+                                or picked_bn_left > (active_bn_left + 600)
+                            )
+                        )
+                        if (
+                            picked is None
+                            or _picked_tier_floor is None
+                            or active_tier_floor is None
+                            or float(_picked_tier_floor) <= active_tier_floor + 1e-12
+                            or slower_reset_upgrade
+                        ):
+                            picked = None
                 else:
                     urgent = (
                         a_unusable
@@ -1472,16 +1490,9 @@ def _handle_rotate(args):
                 )
                 return 3
 
-        # Branch 3: select healthy candidate (prefer gemini-safe on claude/gpt)
-        best, _best_score, table, warn = pick_rotate_candidate(
-            args.threshold,
-            exclude_email=cur_email,
-            now=now,
-            group=args.group,
-            cooldowns=cds,
-            gemini_guard=True,
-        )
-        if best is None and rot_stairs:
+        # Branch 3: select healthy candidate (stair fast-reset-first for gemini when enabled; else gemini-safe on claude/gpt)
+        warn = None
+        if rot_stairs and normalize_group(args.group) == "gemini":
             best, _best_score, table, _, _ = pick_healthy_stair(
                 rot_stairs,
                 exclude_email=cur_email,
@@ -1490,6 +1501,24 @@ def _handle_rotate(args):
                 cooldowns=cds,
                 require_upgrade=False,
             )
+        else:
+            best, _best_score, table, warn = pick_rotate_candidate(
+                args.threshold,
+                exclude_email=cur_email,
+                now=now,
+                group=args.group,
+                cooldowns=cds,
+                gemini_guard=True,
+            )
+            if best is None and rot_stairs:
+                best, _best_score, table, _, _ = pick_healthy_stair(
+                    rot_stairs,
+                    exclude_email=cur_email,
+                    now=now,
+                    group="gemini",
+                    cooldowns=cds,
+                    require_upgrade=False,
+                )
         if best is None:
             payload = {
                 "ok": False,
