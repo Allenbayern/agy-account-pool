@@ -312,6 +312,7 @@ def _unknown_score(tier_incompatible=False):
         "w5h_reset_ts": None,
         "weekly_frac": None,
         "weekly_reset_ts": None,
+        "weekly_reset_left_s": 0,
         "active_weekly_ready": False,
         "projected_reset": False,
         "tier_incompatible": bool(tier_incompatible),
@@ -421,6 +422,11 @@ def quota_score(acct, now=None, group="gemini", threshold=0.15):
     weekly_frac = min(weekly_vals) if weekly_vals else None
     weekly_reset_ts = max(weekly_resets) if weekly_resets else None
     weekly_future_reset_ts = max(weekly_resets_future) if weekly_resets_future else None
+    weekly_reset_left_s = (
+        max(0, int(weekly_future_reset_ts - now))
+        if (weekly_future_reset_ts is not None and weekly_future_reset_ts > now)
+        else 0
+    )
     min_ready = max(low_cutoff, 0.15)
     active_weekly_ready = bool(
         has_weekly
@@ -511,6 +517,7 @@ def quota_score(acct, now=None, group="gemini", threshold=0.15):
         "w5h_reset_ts": w5h_reset_ts,
         "weekly_frac": weekly_frac,
         "weekly_reset_ts": weekly_reset_ts,
+        "weekly_reset_left_s": weekly_reset_left_s,
         "active_weekly_ready": active_weekly_ready,
         "projected_reset": projected_reset,
         "tier_incompatible": False,
@@ -820,6 +827,30 @@ def _is_consuming_quota(score):
     return False
 
 
+def _weekly_priority_key(score):
+    """Return (band, reset_left_s) prioritizing fastest-resetting active Gemini weekly quota.
+
+    band 0: weekly bucket already consuming (< 100%, non-projected) with a future weekly reset -> sort by weekly_reset_left_s
+    band 1: no active weekly consumption, fallback to consuming 5h/model window -> sort by bottleneck_reset_left_s
+    band 2: untouched 100% or no future reset -> 10**12
+    """
+    if not score or not score.get("known") or score.get("projected_reset"):
+        return (2, 10**12)
+    wk_frac = score.get("weekly_frac")
+    wk_left = int(score.get("weekly_reset_left_s") or 0)
+    if (
+        score.get("has_weekly_bucket")
+        and wk_frac is not None
+        and wk_frac < 1.0 - 1e-9
+        and wk_left > 0
+    ):
+        return (0, wk_left)
+    bn_left = int(score.get("bottleneck_reset_left_s") or score.get("reset_left_s") or 0)
+    if _is_consuming_quota(score) and bn_left > 0:
+        return (1, bn_left)
+    return (2, 10**12)
+
+
 def pick_healthy(threshold, exclude_email=None, now=None, group="gemini", cooldowns=None, allow_fallback=False):
     now = now if now is not None else time.time()
     cds = cooldowns if isinstance(cooldowns, dict) else {}
@@ -846,7 +877,7 @@ def pick_healthy(threshold, exclude_email=None, now=None, group="gemini", cooldo
         quarantined = 1 if (q_left > 0 or _is_reset_waiting(s)) else 0
         if not s["known"]:
             if norm_group == "gemini":
-                return (quarantined, 2, 1, 1, 1, 10**12, 0.0, 0.0, 0)
+                return (quarantined, 2, 1, 1, 2, 10**12, 0.0, 0.0, 0)
             return (quarantined, 2, 1, 1, 1, 0.0, 0.0, 0)
         below = 0 if _above_threshold(s["effective_frac"], threshold) else 1
         fresh = 0 if not s["stale"] else 1
@@ -856,15 +887,20 @@ def pick_healthy(threshold, exclude_email=None, now=None, group="gemini", cooldo
         w5 = s["weekly_5h"] if s["weekly_5h"] is not None else 0.0
         r_left = int(s.get("reset_left_s") or 0)
         if norm_group == "gemini":
+            wk_left = int(s.get("weekly_reset_left_s") or 0)
             bn_left = int(s.get("bottleneck_reset_left_s") or r_left or 0)
-            consuming_fast = 0 if (
+            if below == 0 and s.get("active_weekly_ready") and wk_left > 0:
+                prio_band, imminent_key = 0, wk_left
+            elif (
                 below == 0
+                and (not s.get("has_weekly_bucket"))
                 and bn_left > 0
                 and _is_consuming_quota(s)
-                and (s.get("active_weekly_ready") or s.get("bottleneck_window") in ("5h", "model"))
-            ) else 1
-            imminent_key = bn_left if consuming_fast == 0 else 10**12
-            return (quarantined, below, fresh, projected, consuming_fast, imminent_key, -eff, -w5, r_left)
+            ):
+                prio_band, imminent_key = 1, bn_left
+            else:
+                prio_band, imminent_key = 2, 10**12
+            return (quarantined, below, fresh, projected, prio_band, imminent_key, -eff, -w5, r_left)
         return (quarantined, below, fresh, projected, active_weekly_rank, -eff, -w5, r_left)
 
     table.sort(key=rank)
@@ -1168,6 +1204,7 @@ def pick_healthy_stair(
     require_upgrade=False,
     min_delta=STAIR_MIN_DELTA,
     active_reset_left_s=None,
+    active_priority_band=None,
 ):
     now = now if now is not None else time.time()
     cds = cooldowns if isinstance(cooldowns, dict) else {}
@@ -1201,12 +1238,10 @@ def pick_healthy_stair(
         _acct, s = item
         fresh = 0 if not s["stale"] else 1
         projected = 1 if s.get("projected_reset") else 0
-        bn_left = int(s.get("bottleneck_reset_left_s") or s.get("reset_left_s") or 0)
-        consuming = 0 if (_is_consuming_quota(s) and bn_left > 0) else 1
-        imminent_key = bn_left if bn_left > 0 else 10**12
+        prio_band, imminent_key = _weekly_priority_key(s)
         eff = s["effective_frac"] if s["effective_frac"] is not None else 0.0
         w5 = s["weekly_5h"] if s["weekly_5h"] is not None else 0.0
-        return (fresh, projected, consuming, imminent_key, -eff, -w5)
+        return (fresh, projected, prio_band, imminent_key, -eff, -w5)
 
     def _table_rank(item):
         acct, s = item
@@ -1214,7 +1249,7 @@ def pick_healthy_stair(
         q_left = quarantine_left(cds, em, now, group=group)
         quarantined = 1 if q_left > 0 else 0
         if not s.get("known"):
-            return (quarantined, 1, 1, 1, 1, 10**12, 0.0, 0.0)
+            return (quarantined, 1, 1, 1, 2, 10**12, 0.0, 0.0)
         elig_floor = 0 if _eligible_for_tier(acct, s, min_floor) else 1
         return (quarantined, elig_floor) + _stair_rank(item)
 
@@ -1227,7 +1262,12 @@ def pick_healthy_stair(
             break
 
     active_tier_idx = tier_index_for_eff(active_eff, stairs) if (require_upgrade and active_eff is not None) else None
-    active_bn_left = int(active_reset_left_s or 0)
+    active_reset_left = int(active_reset_left_s or 0)
+    active_band = (
+        int(active_priority_band)
+        if active_priority_band is not None
+        else (0 if active_reset_left > 0 else 2)
+    )
     candidates = []
     for acct, s in table:
         em = (acct.get("email") or "").lower()
@@ -1238,11 +1278,17 @@ def pick_healthy_stair(
         if require_upgrade and active_eff is not None:
             eff = s.get("effective_frac")
             cand_tier_idx = tier_index_for_eff(eff, stairs)
-            cand_bn_left = int(s.get("bottleneck_reset_left_s") or s.get("reset_left_s") or 0)
+            cand_band, cand_reset_left = _weekly_priority_key(s)
             faster_reset = bool(
-                _is_consuming_quota(s)
-                and cand_bn_left > 0
-                and (active_bn_left <= 0 or (cand_bn_left + 600) < active_bn_left)
+                cand_band < 2
+                and (
+                    cand_band < active_band
+                    or (
+                        cand_band == active_band
+                        and cand_reset_left > 0
+                        and (active_reset_left <= 0 or (cand_reset_left + 600) < active_reset_left)
+                    )
+                )
             )
             if not (
                 (cand_tier_idx < active_tier_idx)

@@ -1502,7 +1502,7 @@ class TestAgyAccountPool(unittest.TestCase):
         # 3) Entering acct2 (eff=0.12, stage_idx=0) aligns acct2 to stage_idx=1 (floor=0.10) -> no 60s bounce to acct3 (0.16)
         a_out = _mk("id-1", "acct1@example.com", 0.0, obs_ts=now)
         a_in = _acct_payload("id-2", "acct2@example.com", w5h=0.12, weekly=0.50, gem_pct=12, claude_pct=100, now=now)
-        a_in["quota"]["quota_groups"][0]["buckets"][0]["reset_time"] = gem_reset_iso
+        a_in["quota"]["quota_groups"][0]["buckets"][0]["reset_time"] = _dt.datetime.fromtimestamp(now + 2 * 86400, tz=_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         a_in["quota"]["quota_groups"][0]["buckets"][1]["reset_time"] = _dt.datetime.fromtimestamp(now + 10800, tz=_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         a_other = _mk("id-3", "acct3@example.com", 0.16, obs_ts=now)
         self._write_custom_pool([a_out, a_in, a_other], desktop_id="id-1")
@@ -2027,7 +2027,7 @@ class TestAgyAccountPool(unittest.TestCase):
         st_l1 = engine.evaluate_pool_once(args_cli, state_l1, now=now + 200, dry_run=False)
         self.assertEqual(st_l1["decision"], "circuit_breaker_l1_hold")
 
-    def test_44_gemini_global_imminent_reset_priority_across_tiers(self):
+    def test_44_gemini_weekly_reset_priority_when_5h_usable(self):
         now = int(time.time())
         stairs = (0.20, 0.10, 0.05, 0.00)
 
@@ -2043,67 +2043,89 @@ class TestAgyAccountPool(unittest.TestCase):
                     m["reset_time"] = bn_iso
             return a
 
-        # 1) Cross-tier: T5% (9%, 2h) beats T20% (25%, 4d), untouched 100% (even with 20m dummy 5h), and dying 4% (10m)
-        a_dying = _mk("id-dying", "dying@example.com", 0.04, 0.80, 600, 4 * 86400)
+        # 1) Core rule: when 5h is usable, fastest-resetting weekly wins over faster-resetting 5h,
+        #    while dying 5h (<=5%) is excluded even if its weekly resets sooner.
+        a_dying_5h = _mk("id-dying5h", "dying5h@example.com", 0.04, 0.40, 1800, 6 * 3600)
+        a_5h_fast_wk_slow = _mk("id-5hfast", "fivehfast@example.com", 0.80, 0.95, 7200, 6 * 86400)
+        a_wk_fast = _mk("id-wkfast", "wkfast@example.com", 1.0, 0.40, 5 * 3600, 12 * 3600)
         a_untouched = _mk("id-full", "full@example.com", 1.0, 1.0, 1200, 5 * 86400)
-        a_t5_fast = _mk("id-t5", "t5fast@example.com", 0.09, 0.70, 7200, 4 * 86400)
-        a_t20_slow = _mk("id-t20", "t20slow@example.com", 0.80, 0.25, 14400, 4 * 86400)
-        self._write_custom_pool([a_dying, a_untouched, a_t5_fast, a_t20_slow])
+        self._write_custom_pool([a_dying_5h, a_5h_fast_wk_slow, a_wk_fast, a_untouched])
+
+        picked0, _, _, _, _ = quota.pick_healthy_stair(stairs, now=now)
+        self.assertIsNotNone(picked0)
+        self.assertEqual(picked0["email"], "wkfast@example.com")
+
+        # 2) Cross-tier: T5% (5h=80%, weekly=9% 12h) beats T20% (5h=90%, weekly=50% 4d) and untouched 100%
+        a_t5_wk_fast = _mk("id-t5wk", "t5wkfast@example.com", 0.80, 0.09, 4 * 3600, 12 * 3600)
+        a_t20_wk_slow = _mk("id-t20wk", "t20wkslow@example.com", 0.90, 0.50, 4 * 3600, 4 * 86400)
+        self._write_custom_pool([a_dying_5h, a_untouched, a_t5_wk_fast, a_t20_wk_slow])
 
         picked, _, _, pool_tier, picked_tier = quota.pick_healthy_stair(stairs, now=now)
         self.assertIsNotNone(picked)
-        self.assertEqual(picked["email"], "t5fast@example.com")
+        self.assertEqual(picked["email"], "t5wkfast@example.com")
         self.assertEqual(pool_tier, 0.20)
         self.assertEqual(picked_tier, 0.05)
 
-        # 2) 5h=15% with weekly=100% (30m reset) beats weekly=60% (4d reset)
+        # 3) Consuming weekly (60%, 4d) beats untouched weekly=100% even if 5h=15% resets in 30m
         a_5h_wk100 = _mk("id-5h", "fiveh@example.com", 0.15, 1.0, 1800, 6 * 86400)
         a_wk60 = _mk("id-wk", "wk60@example.com", 0.90, 0.60, 14400, 4 * 86400)
         self._write_custom_pool([a_untouched, a_5h_wk100, a_wk60])
         picked2, _, _, _, _ = quota.pick_healthy_stair(stairs, now=now)
-        self.assertEqual(picked2["email"], "fiveh@example.com")
+        self.assertEqual(picked2["email"], "wk60@example.com")
 
-        # 3) require_upgrade step-out from 14% (4d) still selects 9% (2h) because it resets meaningfully sooner
-        self._write_custom_pool([a_t5_fast, a_t20_slow])
+        # 4) require_upgrade step-out from 14% (weekly 4d) selects 9% (weekly 12h)
+        self._write_custom_pool([a_t5_wk_fast, a_t20_wk_slow])
         picked3, _, _, _, _ = quota.pick_healthy_stair(
             stairs,
             now=now,
             active_eff=0.14,
             require_upgrade=True,
             active_reset_left_s=4 * 86400,
+            active_priority_band=0,
         )
-        self.assertEqual(picked3["email"], "t5fast@example.com")
+        self.assertEqual(picked3["email"], "t5wkfast@example.com")
 
-        # 4) Healthy active T5% (9%, 2h30m, non-burn-through) stays pool_keep when T20% (50%, 4d) enters
-        a_t5_3h = _mk("id-t5b", "t5threeh@example.com", 0.09, 0.70, 9000, 4 * 86400)
-        a_t20_50 = _mk("id-t20b", "t20fifty@example.com", 0.90, 0.50, 14400, 4 * 86400)
-        self._write_custom_pool([a_t5_3h, a_t20_50], desktop_id="id-t5b")
-        switcher.sync_cli_only(a_t5_3h, no_reload=True, sync_cursor_flag=False, force=True)
+        # 5a) Healthy active T5% with faster weekly (9%, 12h) stays pool_keep when T20% (50%, 4d) enters
+        self._write_custom_pool([a_t5_wk_fast, a_t20_wk_slow], desktop_id="id-t5wk")
+        switcher.sync_cli_only(a_t5_wk_fast, no_reload=True, sync_cursor_flag=False, force=True)
         args_cli = self._args(cli_only=True, stair_thresholds="0.20,0.10,0.05,0.00")
         st_keep = engine.evaluate_pool_once(
             args_cli,
-            {"gemini_stages": {"t5threeh@example.com": {"stage_idx": 2, "floor": 0.05, "reset_ts": now + 9000, "last_eff": 0.12, "updated_at": now - 600}}},
+            {"gemini_stages": {"t5wkfast@example.com": {"stage_idx": 2, "floor": 0.05, "reset_ts": now + 12 * 3600, "last_eff": 0.12, "updated_at": now - 600}}},
             now=now,
             dry_run=False,
         )
         self.assertEqual(st_keep["decision"], "pool_keep")
-        self.assertEqual(st_keep["target_account"], "t5threeh@example.com")
+        self.assertEqual(st_keep["target_account"], "t5wkfast@example.com")
 
-        # 5) --rotate --group gemini --threshold 0.20 selects cross-tier fastest-resetting account (t5fast 9% 2h over t20fifty 50% 4d)
-        self._write_custom_pool([a_t5_fast, a_t20_50, a_wk60], desktop_id="id-wk")
+        # 5b) Active T5% with fast 5h (9%, 2h30m) but slow weekly (70%, 6d) DOES upgrade to T20% with fast weekly (40%, 12h)
+        a_t5_slow_wk = _mk("id-t5slowwk", "t5slowwk@example.com", 0.09, 0.70, 9000, 6 * 86400)
+        self._write_custom_pool([a_t5_slow_wk, a_wk_fast], desktop_id="id-t5slowwk")
+        switcher.sync_cli_only(a_t5_slow_wk, no_reload=True, sync_cursor_flag=False, force=True)
+        st_up = engine.evaluate_pool_once(
+            args_cli,
+            {"gemini_stages": {"t5slowwk@example.com": {"stage_idx": 2, "floor": 0.05, "reset_ts": now + 9000, "last_eff": 0.12, "updated_at": now - 600}}},
+            now=now,
+            dry_run=False,
+        )
+        self.assertEqual(st_up["decision"], "stair_upgrade")
+        self.assertEqual(st_up["target_account"], "wkfast@example.com")
+
+        # 6) --rotate --group gemini --threshold 0.20 selects cross-tier fastest-weekly-resetting account
+        self._write_custom_pool([a_t5_wk_fast, a_t20_wk_slow, a_wk60], desktop_id="id-wk")
         switcher.sync_cli_only(a_wk60, no_reload=True, sync_cursor_flag=False, force=True)
         buf = io.StringIO()
         with redirect_stdout(buf):
             rc = engine.main(["--rotate", "--cli-only", "--group", "gemini", "--threshold", "0.20", "--no-notify", "--json"])
         self.assertEqual(rc, 0)
         res = json.loads(buf.getvalue().strip())
-        self.assertEqual(res["to_account"], "t5fast@example.com")
+        self.assertEqual(res["to_account"], "t5wkfast@example.com")
 
-        # 6) Non-stair pick_healthy(..., group="gemini") also prefers faster-resetting account
-        a_25_1h = _mk("id-25", "fast25@example.com", 0.25, 0.80, 3600, 4 * 86400)
-        self._write_custom_pool([a_t20_50, a_25_1h])
+        # 7) Non-stair pick_healthy(..., group="gemini") also prioritizes fastest weekly reset over faster 5h reset
+        a_5h_1h_wk_5d = _mk("id-5h1h", "fast5hslowwk@example.com", 0.25, 0.80, 3600, 5 * 86400)
+        self._write_custom_pool([a_5h_1h_wk_5d, a_wk_fast, a_t20_wk_slow])
         picked_ns, _, _ = quota.pick_healthy(0.15, now=now, group="gemini")
-        self.assertEqual(picked_ns["email"], "fast25@example.com")
+        self.assertEqual(picked_ns["email"], "wkfast@example.com")
 
     def test_45_burn_through_allows_model_bottleneck_and_blocks_untouched_or_projected(self):
         now = int(time.time())

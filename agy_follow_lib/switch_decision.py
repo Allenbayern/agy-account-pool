@@ -42,7 +42,7 @@ from .monitor import (
     scan_logs_for_quota_errors,
 )
 from .quota import (
-    _is_consuming_quota,
+    _weekly_priority_key,
     advance_gemini_stage,
     align_gemini_stage_on_enter,
     describe_table,
@@ -880,7 +880,7 @@ def evaluate_pool_once(
                         and (not is_zero_depleted)
                         and (a_below or a_stair_upgrade)
                     )
-                    active_bn_left = int(active_score.get("bottleneck_reset_left_s") or active_score.get("reset_left_s") or 0)
+                    active_band, active_prio_left = _weekly_priority_key(active_score)
                     picked, picked_score, _, _, _picked_tier_floor = pick_healthy_stair(
                         stairs,
                         exclude_email=active_email,
@@ -890,19 +890,21 @@ def evaluate_pool_once(
                         active_eff=a_eff,
                         require_upgrade=is_stair_step,
                         min_delta=STAIR_MIN_DELTA,
-                        active_reset_left_s=active_bn_left,
+                        active_reset_left_s=active_prio_left if active_band < 2 else 0,
+                        active_priority_band=active_band,
                     )
                     if a_stair_upgrade:
-                        picked_bn_left = int((picked_score or {}).get("bottleneck_reset_left_s") or (picked_score or {}).get("reset_left_s") or 0) if picked_score else 0
+                        picked_band, picked_prio_left = _weekly_priority_key(picked_score)
                         slower_reset_upgrade = bool(
                             a_eff is not None
                             and a_eff > float(SAFE_TARGET_FLOOR) + 1e-12
-                            and _is_consuming_quota(active_score)
-                            and active_bn_left > 0
+                            and active_band < 2
                             and (
-                                not _is_consuming_quota(picked_score)
-                                or picked_bn_left <= 0
-                                or picked_bn_left > (active_bn_left + 600)
+                                picked_band > active_band
+                                or (
+                                    picked_band == active_band
+                                    and picked_prio_left > (active_prio_left + 600)
+                                )
                             )
                         )
                         if (
