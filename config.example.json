@@ -27,5 +27,12 @@
     "idle_seconds": 45,
     "max_idle_kills_per_run": 2
   },
+  "dual_model_gate": {
+    "enabled": true,
+    "required_models": ["hydrogen", "neon"],
+    "verify_ttl_seconds": 21600,
+    "unknown_retry_seconds": 300,
+    "max_retries": 2
+  },
   "alert_command": ""
 }

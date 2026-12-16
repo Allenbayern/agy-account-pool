@@ -64,6 +64,20 @@ DEFAULT_ACP_RELOAD = {
     "max_idle_kills_per_run": 2,
 }
 
+DEFAULT_DUAL_MODEL_GATE = {
+    "enabled": True,
+    "required_models": ["hydrogen", "neon"],
+    "verify_ttl_seconds": 6 * 3600,
+    "disabled_recheck_seconds": 6 * 3600,
+    "unknown_retry_seconds": 300,
+    "max_retries": 2,
+    "retry_backoff_seconds": 0.5,
+    "request_timeout_seconds": 10.0,
+    "min_reliable_models": 15,
+    "user_agent": "antigravity/hub/2.34.0 (aidev_client; os_type=windows; arch=amd64; cl=1026637980)",
+    "endpoint": "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels",
+}
+
 
 def account_alias(email):
     if not email or not isinstance(email, str):
@@ -201,6 +215,32 @@ def get_effective_policy(user_cfg=None):
     if not alert_command and isinstance(cfg.get("alert_command"), str):
         alert_command = cfg["alert_command"].strip()
 
+    dual_gate = dict(DEFAULT_DUAL_MODEL_GATE)
+    raw_dg = cfg.get("dual_model_gate")
+    if isinstance(raw_dg, dict):
+        for k, dv in DEFAULT_DUAL_MODEL_GATE.items():
+            if k not in raw_dg or raw_dg[k] is None:
+                continue
+            if isinstance(dv, bool):
+                dual_gate[k] = bool(raw_dg[k])
+            elif isinstance(dv, int):
+                try:
+                    dual_gate[k] = int(raw_dg[k])
+                except (TypeError, ValueError):
+                    pass
+            elif isinstance(dv, float):
+                try:
+                    dual_gate[k] = float(raw_dg[k])
+                except (TypeError, ValueError):
+                    pass
+            elif isinstance(dv, list) and isinstance(raw_dg[k], (list, tuple)):
+                dual_gate[k] = [str(x).strip().lower() for x in raw_dg[k] if str(x).strip()]
+            elif isinstance(dv, str) and str(raw_dg[k]).strip():
+                dual_gate[k] = str(raw_dg[k]).strip()
+    env_dg = os.environ.get("AGY_DUAL_MODEL_GATE")
+    if env_dg is not None and env_dg.strip() != "":
+        dual_gate["enabled"] = env_dg.strip().lower() not in ("0", "false", "off", "no")
+
     return {
         "group": group,
         "threshold": threshold,
@@ -210,6 +250,7 @@ def get_effective_policy(user_cfg=None):
         "circuit_breaker": cb,
         "acp_reload": acp_reload,
         "alert_command": alert_command,
+        "dual_model_gate": dual_gate,
     }
 
 

@@ -119,6 +119,7 @@ class TestV2AntibanAcpChain(unittest.TestCase):
                 "AGY_NO_NOTIFY": "1",
                 "AGY_NO_RELOAD_SIGNAL": "1",
                 "AGY_NO_ACP_RELOAD": "1",
+                "AGY_DUAL_MODEL_GATE": "0",
                 "XDG_STATE_HOME": os.path.join(self.root, "xdg_state"),
             }
         )

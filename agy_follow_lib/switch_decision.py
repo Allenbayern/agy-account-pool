@@ -56,6 +56,7 @@ from .quota import (
     pick_healthy,
     pick_healthy_stair,
     pick_rotate_candidate,
+    prune_cooldowns,
     quarantine_left,
     quota_score,
     reconcile_cooldowns,
@@ -64,6 +65,15 @@ from .quota import (
     tier_index_for_eff,
     tools_active_account,
     usable,
+)
+from .model_entitlement import (
+    emit_gate_no_candidate_alert,
+    is_account_entitlement_eligible,
+    is_active_account_confirmed_invalid,
+    is_dual_model_gate_enabled,
+    should_probe_account,
+    summarize_pool_entitlements,
+    sync_pool_entitlements,
 )
 from .quota_probe import _empty_score
 from .switcher import (
@@ -103,6 +113,7 @@ def run_jit(args):
             if cb_status["l2_frozen"]:
                 return 0
             by_email = {(a.get("email") or "").lower(): a for a in list_accounts()}
+            gate_enabled = is_dual_model_gate_enabled()
             jit_stairs = parse_stair_thresholds(getattr(args, "stair_thresholds", None), group=args.group)
             jit_burn_s = int(getattr(args, "burn_through_seconds", STAIR_BURN_THROUGH_SECONDS))
             jit_stair_enabled = bool(jit_stairs)
@@ -117,6 +128,12 @@ def run_jit(args):
             if healed or stage_resets:
                 save_state(state)
             cur_acct = by_email.get((cli_email or "").lower())
+            if gate_enabled and cur_acct is not None:
+                need_p, why_p = should_probe_account(state, cur_acct, now=now)
+                if why_p in ("new_account", "account_id_changed", "token_reimported", "recovered_from_external_disable", "reimported_file_changed"):
+                    if sync_pool_entitlements(state, [cur_acct], now=now, only_emails=[cli_email]).get("changed"):
+                        save_state(state)
+            cur_gate_invalid, cur_gate_reason = is_active_account_confirmed_invalid(state, cur_acct)
             cur_score = quota_score(cur_acct, now=now, group=args.group, threshold=jit_threshold) if cur_acct else _empty_score()
             cur_eff = cur_score.get("effective_frac")
             cur_models_min = cur_score.get("models_min_frac")
@@ -133,7 +150,12 @@ def run_jit(args):
             else:
                 cur_floor = float(args.threshold)
             cur_below = bool(cur_score["known"] and cur_eff is not None and cur_eff <= cur_floor)
-            cur_unusable = (cur_acct is None) or (not usable(cur_acct)) or (bool(cli_email) and not is_account_allowed(cli_email))
+            cur_unusable = (
+                (cur_acct is None)
+                or (not usable(cur_acct))
+                or (bool(cli_email) and not is_account_allowed(cli_email))
+                or cur_gate_invalid
+            )
             cur_zero_depleted = bool(
                 cur_score["known"]
                 and (
@@ -144,7 +166,11 @@ def run_jit(args):
             pin_info = state.get("manual_pin")
             pin_active = False
             if isinstance(pin_info, dict) and cli_email and (pin_info.get("email") or "").strip().lower() == cli_email.strip().lower():
-                if _is_pin_expired(pin_info, now):
+                if cur_gate_invalid:
+                    state.pop("manual_pin", None)
+                    log("MANUAL_PIN_CLEARED email=%s reason=dual_model_entitlement_invalid (%s)" % (cli_email, cur_gate_reason))
+                    save_state(state)
+                elif _is_pin_expired(pin_info, now):
                     state.pop("manual_pin", None)
                     log("MANUAL_PIN_EXPIRED email=%s" % cli_email)
                     save_state(state)
@@ -159,6 +185,7 @@ def run_jit(args):
                 and is_account_allowed(cli_email)
                 and cur_acct is not None
                 and usable(cur_acct)
+                and (not cur_gate_invalid)
                 and (pin_active or (quarantine_left(cds, cli_email, now, group=args.group) <= 0 and not cur_below))
             )
             if not healthy:
@@ -172,6 +199,7 @@ def run_jit(args):
                         group=args.group,
                         cooldowns=cds,
                         require_upgrade=False,
+                        state=state,
                     )
                 else:
                     picked, picked_score, _ = pick_healthy(
@@ -181,7 +209,17 @@ def run_jit(args):
                         group=args.group,
                         cooldowns=cds,
                         allow_fallback=False,
+                        state=state,
                     )
+                if picked is None and cur_gate_invalid:
+                    emit_gate_no_candidate_alert(
+                        state,
+                        cli_email,
+                        cur_gate_reason,
+                        now=now,
+                        no_notify=bool(getattr(args, "no_notify", False)),
+                    )
+                    save_state(state)
                 if picked is not None:
                     ok, res = _safe_sync_cli_only(
                         picked,
@@ -265,6 +303,12 @@ def evaluate_pool_once(
     work_state = copy.deepcopy(state) if dry_run else state
     pool = list_accounts()
     by_email = {(a.get("email") or "").lower(): a for a in pool}
+    gate_enabled = is_dual_model_gate_enabled()
+    ent_sync = (
+        sync_pool_entitlements(work_state, pool, now=now)
+        if (gate_enabled and not dry_run)
+        else {"changed": False}
+    )
     healed = reconcile_cooldowns(
         work_state,
         by_email,
@@ -331,7 +375,11 @@ def evaluate_pool_once(
         )
 
     acp_reload_requested = False
-    state_dirty = False
+    state_dirty = bool(ent_sync.get("changed"))
+    a_gate_invalid, a_gate_reason = is_active_account_confirmed_invalid(work_state, active_acct)
+    if a_gate_invalid and not active_reason:
+        active_reason = "当前账号缺失 Hydrogen+Neon 双模型权限 (%s)" % a_gate_reason
+        active_reason_code = "dual_model_gate_invalid"
     if fatal_hits and not dry_run:
         record_fatal_risk_hits(
             work_state,
@@ -437,6 +485,7 @@ def evaluate_pool_once(
             now=now,
             group=args.group,
             cooldowns=cds,
+            state=work_state,
         )
     else:
         active_stage = None
@@ -447,6 +496,7 @@ def evaluate_pool_once(
             now=now,
             group=args.group,
             cooldowns=cds,
+            state=work_state,
         )
 
     decision = "pool_keep"
@@ -516,12 +566,15 @@ def evaluate_pool_once(
         if (
             (not pin_email)
             or (active_low and active_low != pin_email)
-            or ((not schema_drift) and (active_acct is None or not usable(active_acct)))
+            or ((not schema_drift) and (active_acct is None or not usable(active_acct) or a_gate_invalid))
         ):
             work_state.pop("manual_pin", None)
             state_dirty = True
             if not dry_run and pin_email:
-                log("MANUAL_PIN_CLEARED email=%s reason=account_mismatch_or_unusable" % pin_email)
+                log(
+                    "MANUAL_PIN_CLEARED email=%s reason=%s"
+                    % (pin_email, ("dual_model_entitlement_invalid" if a_gate_invalid else "account_mismatch_or_unusable"))
+                )
         elif active_low == pin_email:
             if _is_pin_expired(pin_info, now):
                 work_state.pop("manual_pin", None)
@@ -725,6 +778,7 @@ def evaluate_pool_once(
                         group=inferred_group,
                         cooldowns=cds,
                         gemini_guard=True,
+                        state=work_state,
                     )
                     if picked is not None and warn is None:
                         target_acct = picked
@@ -776,6 +830,7 @@ def evaluate_pool_once(
                         group=args.group,
                         cooldowns=cds,
                         require_upgrade=False,
+                        state=work_state,
                     )
                 else:
                     picked, picked_score, _ = pick_healthy(
@@ -785,6 +840,7 @@ def evaluate_pool_once(
                         group=args.group,
                         cooldowns=cds,
                         allow_fallback=False,
+                        state=work_state,
                     )
                 if picked is not None:
                     target_acct = picked
@@ -830,7 +886,7 @@ def evaluate_pool_once(
             save_state(work_state)
     else:
         a_quarantined = quarantine_left(cds, active_email, now, group=args.group) > 0
-        a_unusable = (active_acct is None) or (not usable(active_acct))
+        a_unusable = (active_acct is None) or (not usable(active_acct)) or a_gate_invalid
         a_eff = active_score.get("effective_frac")
         a_models_min = active_score.get("models_min_frac")
         effective_floor = float(active_stage["floor"]) if stair_enabled else float(args.threshold)
@@ -892,6 +948,7 @@ def evaluate_pool_once(
                         min_delta=STAIR_MIN_DELTA,
                         active_reset_left_s=active_prio_left if active_band < 2 else 0,
                         active_priority_band=active_band,
+                        state=work_state,
                     )
                     if a_stair_upgrade:
                         picked_band, picked_prio_left = _weekly_priority_key(picked_score)
@@ -935,6 +992,7 @@ def evaluate_pool_once(
                         group=args.group,
                         cooldowns=cds,
                         allow_fallback=False,
+                        state=work_state,
                     )
                     if (
                         picked is not None
@@ -956,8 +1014,18 @@ def evaluate_pool_once(
                             work_state.pop("pending_switch", None)
                             save_state(work_state)
                     else:
-                        decision = "pool_exhausted"
-                        if stair_enabled:
+                        decision = "dual_model_no_healthy_candidate" if a_gate_invalid else "pool_exhausted"
+                        if a_gate_invalid:
+                            note = active_reason or "当前账号双模型权限失效，且池中无已验证 Hydrogen+Neon 健康候选"
+                            if not dry_run:
+                                emit_gate_no_candidate_alert(
+                                    work_state,
+                                    active_email,
+                                    a_gate_reason,
+                                    now=now,
+                                    no_notify=bool(getattr(args, "no_notify", False)),
+                                )
+                        elif stair_enabled:
                             note = active_reason or (
                                 "当前账号触发阶梯下限 %.0f%%，但池中无更高档或至少高 %.0f%% 的健康候选"
                                 % (effective_floor * 100, STAIR_MIN_DELTA * 100)
@@ -1204,6 +1272,7 @@ def evaluate_pool_once(
         "gemini_stages": gemini_stages if stair_enabled else None,
         "manual_pin": manual_pin_status,
         "circuit_breaker": get_circuit_breaker_status(work_state, now=now),
+        "dual_model_gate": summarize_pool_entitlements(work_state, pool, now=now),
         "acp_reload_requested": bool(acp_reload_requested),
         "active_quota": score_summary,
         "desktop_quota": score_summary,
@@ -1234,16 +1303,25 @@ def _evaluate_legacy(args, state, now, dry_run=False):
     have_email, have_src = cli_identity()
     pool = list_accounts()
     by_email = {(a.get("email") or "").lower(): a for a in pool}
+    gate_enabled = is_dual_model_gate_enabled()
+    if gate_enabled and not dry_run:
+        if sync_pool_entitlements(state, pool, now=now).get("changed"):
+            save_state(state)
     cur_acct = by_email.get((have_email or "").lower())
     cur_score = quota_score(cur_acct, now, args.group) if cur_acct else {"known": False, "effective_frac": None, "weekly_5h": None, "models_min_frac": None, "stale": True}
     tgt_score = quota_score(follow_acct, now, args.group) if follow_acct else {"known": False, "effective_frac": None, "weekly_5h": None, "models_min_frac": None, "stale": True}
     schema_drift = (meta.get("reason_code") == "missing_field") and bool(pool)
     cds = prune_cooldowns(state, now=now)
-    _p, _ps, table = pick_healthy(args.threshold, exclude_email=None, now=now, group=args.group, cooldowns=cds)
+    _p, _ps, table = pick_healthy(args.threshold, exclude_email=None, now=now, group=args.group, cooldowns=cds, state=state)
 
-    def depleted(score, acct):
+    def depleted(score, acct, is_target=False):
         if acct is None or not usable(acct):
             return True
+        if gate_enabled:
+            if is_target and not is_account_entitlement_eligible(state, acct, now=now)[0]:
+                return True
+            if (not is_target) and is_active_account_confirmed_invalid(state, acct)[0]:
+                return True
         if not score["known"]:
             return False
         eff = score.get("effective_frac")
@@ -1251,10 +1329,13 @@ def _evaluate_legacy(args, state, now, dry_run=False):
 
     desired, decision, note = None, None, None
     if args.mode == "follow":
-        desired, decision = follow_acct, "follow_tools"
+        if gate_enabled and follow_acct is not None and not is_account_entitlement_eligible(state, follow_acct, now=now)[0]:
+            desired, decision, note = None, "dual_model_gate_blocked", "Follow 目标账号未通过 Hydrogen+Neon 双模型门禁"
+        else:
+            desired, decision = follow_acct, "follow_tools"
     elif args.mode == "quota":
         if depleted(cur_score, cur_acct):
-            picked, _, _ = pick_healthy(args.threshold, exclude_email=have_email, now=now, group=args.group, cooldowns=cds)
+            picked, _, _ = pick_healthy(args.threshold, exclude_email=have_email, now=now, group=args.group, cooldowns=cds, state=state)
             if picked is not None:
                 desired, decision = picked, "quota_switch"
             else:
@@ -1263,13 +1344,13 @@ def _evaluate_legacy(args, state, now, dry_run=False):
         else:
             desired, decision = cur_acct, "quota_keep"
     else:  # hybrid
-        if follow_acct is not None and not depleted(tgt_score, follow_acct):
+        if follow_acct is not None and not depleted(tgt_score, follow_acct, is_target=True):
             desired, decision = follow_acct, "follow_tools"
         elif cur_acct is not None and not depleted(cur_score, cur_acct):
             desired, decision = cur_acct, "keep_healthy_cli"
             note = "Tools 目标账号不可用或额度耗尽，保持 CLI 现有健康账号"
         else:
-            picked, _, _ = pick_healthy(args.threshold, exclude_email=have_email, now=now, group=args.group, cooldowns=cds)
+            picked, _, _ = pick_healthy(args.threshold, exclude_email=have_email, now=now, group=args.group, cooldowns=cds, state=state)
             desired = picked or cur_acct or follow_acct
             decision = "quota_switch" if picked else ("quota_hold" if desired else None)
 
@@ -1324,6 +1405,17 @@ def _handle_switch_to(args):
     with acquire_lock(nonblocking=False):
         now = time.time()
         state = load_state()
+        if is_dual_model_gate_enabled():
+            if sync_pool_entitlements(state, [acct], now=now, only_emails=[email], include_external_disabled=True).get("changed"):
+                save_state(state)
+            elig, gate_reason, _ = is_account_entitlement_eligible(state, acct, now=now)
+            if not elig:
+                msg = "账号未通过 Hydrogen+Neon 双模型门禁 (%s): %s" % (gate_reason, email)
+                if args.json:
+                    print(json.dumps({"ok": False, "action": "error", "reason": gate_reason, "error": msg}, ensure_ascii=False))
+                else:
+                    print("ERROR %s" % msg, file=sys.stderr)
+                return 3
         if args.cli_only:
             from_email, _ = cli_identity()
         else:
@@ -1417,6 +1509,9 @@ def _handle_rotate(args):
         state = load_state()
         cli_email, _ = cli_identity()
         by_email = {(a.get("email") or "").lower(): a for a in list_accounts()}
+        if is_dual_model_gate_enabled():
+            if sync_pool_entitlements(state, list(by_email.values()), now=now).get("changed"):
+                save_state(state)
         rot_stairs = parse_stair_thresholds(getattr(args, "stair_thresholds", None), group=args.group)
         rot_threshold = rot_stairs[0] if rot_stairs else args.threshold
         healed = reconcile_cooldowns(state, by_email, args.group, rot_threshold, now=now, stairs=rot_stairs)
@@ -1502,6 +1597,7 @@ def _handle_rotate(args):
                 group="gemini",
                 cooldowns=cds,
                 require_upgrade=False,
+                state=state,
             )
         else:
             best, _best_score, table, warn = pick_rotate_candidate(
@@ -1511,6 +1607,7 @@ def _handle_rotate(args):
                 group=args.group,
                 cooldowns=cds,
                 gemini_guard=True,
+                state=state,
             )
             if best is None and rot_stairs:
                 best, _best_score, table, _, _ = pick_healthy_stair(
@@ -1520,8 +1617,18 @@ def _handle_rotate(args):
                     group="gemini",
                     cooldowns=cds,
                     require_upgrade=False,
+                    state=state,
                 )
         if best is None:
+            if is_dual_model_gate_enabled():
+                emit_gate_no_candidate_alert(
+                    state,
+                    cur_email,
+                    "rotate_no_dual_model_candidate",
+                    now=now,
+                    no_notify=bool(getattr(args, "no_notify", False)),
+                )
+                save_state(state)
             payload = {
                 "ok": False,
                 "action": "no_healthy_candidate",

@@ -8,6 +8,12 @@ import time
 
 from .config import STAIR_BURN_THROUGH_SECONDS, load_state
 from .cooldown_policy import _format_manual_pin_status, get_circuit_breaker_status
+from .model_entitlement import (
+    get_account_entitlement_entry,
+    is_account_entitlement_eligible,
+    is_dual_model_gate_enabled,
+    summarize_pool_entitlements,
+)
 from .quota import (
     describe_table,
     format_duration_short,
@@ -270,6 +276,8 @@ def probe_pool_status(args=None, state=None, now=None):
         elif is_usable and sc.get("known") and not row.get("below_threshold"):
             healthy_count += 1
 
+        gate_elig, gate_reason, gate_entry = is_account_entitlement_eligible(ctx["work_state"], acct, now=now_ts)
+        gate_entry = gate_entry or get_account_entitlement_entry(ctx["work_state"], acct) or {}
         acct_rows.append(
             {
                 "email": em,
@@ -277,6 +285,10 @@ def probe_pool_status(args=None, state=None, now=None):
                 "is_desktop": bool(row.get("is_desktop_account")),
                 "is_cli": bool(row.get("is_cli_account")),
                 "usable": is_usable,
+                "dual_model_eligible": bool(gate_elig),
+                "dual_model_status": gate_entry.get("status") or ("gate_disabled" if not is_dual_model_gate_enabled() else "unknown"),
+                "dual_model_policy_disabled": bool(gate_entry.get("policy_disabled")),
+                "dual_model_reason": gate_reason,
                 "effective_pct": _frac_to_pct(eff_frac),
                 "five_h_pct": _frac_to_pct(sc.get("w5h_frac") if sc.get("w5h_frac") is not None else sc.get("weekly_5h")),
                 "weekly_pct": _frac_to_pct(sc.get("weekly_frac")),
@@ -323,6 +335,7 @@ def probe_pool_status(args=None, state=None, now=None):
         },
         "manual_pin": _format_manual_pin_status(ctx["work_state"].get("manual_pin"), now=now_ts),
         "circuit_breaker": get_circuit_breaker_status(ctx["work_state"], now=now_ts),
+        "dual_model_gate": summarize_pool_entitlements(ctx["work_state"], ctx["accounts"], now=now_ts),
         "pool_summary": {
             "total": len(acct_rows),
             "usable": usable_count,
@@ -375,6 +388,10 @@ def format_status_table(payload):
             flags.append("BURN")
         if row.get("stale"):
             flags.append("STALE")
+        if row.get("dual_model_policy_disabled"):
+            flags.append("NO_NEON_BAN")
+        elif row.get("dual_model_status") and row.get("dual_model_status") not in ("verified_dual_ok", "gate_disabled"):
+            flags.append("GATE:" + str(row.get("dual_model_status")).upper())
         lines.append(
             "%-28s  %-6s  %-6s  %-6s  %-9s  %s"
             % (

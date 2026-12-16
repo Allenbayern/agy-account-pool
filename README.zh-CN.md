@@ -86,6 +86,9 @@ macOS 安装完成后，建议在 **Antigravity Tools 设置** 中确认以下 3
 agy-account-follow status --json
 agy-account-follow quota --model gemini-4-hydrogen --json
 
+# Hydrogen + Neon 双模型权限硬门禁逐号核验（脱敏 JSON 输出）
+agy-account-follow verify-models --cli-only --redact --json
+
 # 查看当前桌面端 / CLI 账号与全池健康度排行
 agy-account-follow --check --mode pool --threshold 0.15
 
@@ -117,7 +120,7 @@ python3 -m unittest discover -s tests -v
 
 ## 安全与免责声明
 
-- 纯本地运行，不发起额外联网请求，不包含任何遥测上传。
+- `status` / `quota` / `--check` 纯本地只读；双模型硬门禁仅在核验/导入/守护同步时使用本机已有 OAuth 授权调用原生账号级只读接口 `fetchAvailableModels`（绝不切换全局账号，无遥测上传）。
 - 日志与报错自动脱敏（`ya29.*`、`1//*`、`eyJ*`、`Bearer ...` 等凭据串一律替换为 `<REDACTED>`）。
 - 仅用于同步管理个人合法拥有的多账号本地客户端状态，请遵守相关平台服务条款。
 

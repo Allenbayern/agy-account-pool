@@ -41,6 +41,7 @@ Unified macOS / Linux auto-switcher (`v4.0.0`) that keeps **Antigravity Desktop 
 - **Modular v4 architecture & read-only JSON contracts**: Core logic is split across `quota_probe.py`, `cooldown_policy.py`, `switch_decision.py`, and `daemon_loop.py` (with `engine.py` as a compatibility facade), exposing strictly read-only `status --json` (`pool-status-v1`) and `quota --model <m> --json` (`pool-quota-v1`) subcommands.
 - **Manual Pin TTL lock & rotation**: `--switch-to` holds a configurable Manual Pin TTL (`--pin-ttl`) until expiry or `--unpin`; `--rotate` safely advances to the next healthy account with anti-double-hop checks.
 - **Automatic log rotation, quiet stderr & failure alerts**: Rotates `~/Library/Logs/agy-account-follow.log` at 2 MB (keeping 3 backups `.log.1`–`.log.3` by default), sets `AGY_FOLLOW_QUIET=1` in LaunchAgent, and supports external failure alerts via `AGY_FOLLOW_ALERT_CMD` (`./install.sh --alert-cmd ...` or `alert_command` in `config.json`).
+- **Hydrogen + Neon dual-model entitlement hard gate**: Verifies per-account entitlements read-only via the native `fetchAvailableModels` endpoint (never switching global accounts to probe). Accounts confirmed as Hydrogen-only without Neon are persistently disabled (`missing_neon_only_hydrogen`) across restarts and re-imports until restored; transient errors/incomplete lists/caches become `unknown` (never banning, never newly selected).
 - **Zero external Python dependencies**: Standard library only (`Python 3.9+` on macOS / Linux).
 
 ## Prerequisites
@@ -85,6 +86,7 @@ Environment overrides `AGY_EXCLUDED_ACCOUNTS` and `AGY_ALLOWED_ACCOUNTS` (comma-
 # Read-only v4.0.0 JSON contracts (never mutates credentials or state)
 agy-account-follow status --json
 agy-account-follow quota --model gemini-4-hydrogen --json
+agy-account-follow verify-models --cli-only --redact --json
 
 # Inspect Desktop vs. CLI status and pool quota table
 agy-account-follow --check --mode pool --threshold 0.15
@@ -117,7 +119,7 @@ python3 -m unittest discover -s tests -v
 
 ## Security, Privacy & Disclaimer
 
-- Operates strictly locally; no network calls or telemetry are added by this project.
+- Operates strictly locally for read-only `status`/`quota`/`--check`; `verify-models` and daemon entitlement checks query only the native per-account `fetchAvailableModels` endpoint using existing local OAuth authorization (no telemetry).
 - Token-like strings (`ya29.*`, `1//*`, `eyJ*`, `Bearer ...`) are automatically redacted in logs.
 - Designed solely for managing your own authorized accounts across local clients; use responsibly in accordance with applicable Terms of Service.
 

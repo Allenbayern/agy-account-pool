@@ -13,6 +13,15 @@ from .cooldown_policy import (
     _resolve_pin_ttl,
     _safe_sync_cli_only,
 )
+from .model_entitlement import (
+    classify_available_models,
+    fetch_account_models_readonly,
+    is_account_entitlement_eligible,
+    is_active_account_confirmed_invalid,
+    is_dual_model_gate_enabled,
+    summarize_pool_entitlements,
+    sync_pool_entitlements,
+)
 from .daemon_loop import (
     CONSECUTIVE_ERROR_ALERT_THRESHOLD,
     build_parser,
@@ -63,13 +72,20 @@ __all__ = [
     "_safe_sync_cli_only",
     "argparse",
     "build_parser",
+    "classify_available_models",
     "evaluate_pool_once",
+    "fetch_account_models_readonly",
     "format_quota_table",
     "format_status_table",
+    "is_account_entitlement_eligible",
+    "is_active_account_confirmed_invalid",
+    "is_dual_model_gate_enabled",
     "main",
     "probe_model_quota",
     "probe_pool_status",
     "resolve_model_group",
     "run_jit",
     "run_watch",
+    "summarize_pool_entitlements",
+    "sync_pool_entitlements",
 ]

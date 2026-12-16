@@ -18,7 +18,15 @@ _ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
-from agy_follow_lib import config, engine, monitor, quota, switcher  # noqa: E402
+from agy_follow_lib import (  # noqa: E402
+    config,
+    daemon_loop,
+    engine,
+    monitor,
+    quota,
+    switch_decision,
+    switcher,
+)
 
 
 def _make_jwt(email):
@@ -104,6 +112,7 @@ class TestAgyAccountPool(unittest.TestCase):
             "AGY_NO_RELOAD_SIGNAL": "1",
             "AGY_ASSUME_DESKTOP_RUNNING": "1",
             "AGY_FOLLOW_QUIET": "1",
+            "AGY_DUAL_MODEL_GATE": "0",
         })
         os.environ.pop("AGY_ALLOWED_ACCOUNTS", None)
         os.environ.pop("AGY_EXCLUDED_ACCOUNTS", None)
@@ -2167,6 +2176,73 @@ class TestAgyAccountPool(unittest.TestCase):
 
         s_proj = dict(s_round, projected_reset=True)
         self.assertFalse(quota.is_burn_through(s_proj, burn_through_seconds=7200))
+
+    def test_46_legacy_evaluate_and_daemon_main_prune_cooldowns_write_intent(self):
+        now = time.time()
+        accts = self._seed_pool(desktop_id="id-2")
+        cli_acct = accts["acct4@example.com"]
+        switcher.sync_cli_only(cli_acct, no_reload=True, sync_cursor_flag=False, force=True)
+        config.atomic_write_json(
+            self.state_path,
+            {
+                "account_cooldowns": {
+                    "expired@example.com": {"until": now - 60, "reason": "429"},
+                    "acct3@example.com": {"until": now + 600, "reason": "429"},
+                }
+            },
+        )
+
+        with (
+            patch.object(daemon_loop, "reap_orphan_sidecars", return_value=(0, 0)),
+            patch.object(switch_decision, "trigger_acp_reload_async", return_value=False),
+            patch.object(switcher, "signal_remote_control_reload", return_value=0),
+            patch.object(switcher, "notify_macos", return_value=None),
+            patch.object(switcher, "switch_classic_via_tools", side_effect=AssertionError("unexpected classic switch")),
+            patch.object(
+                switch_decision,
+                "sync_cli_only",
+                return_value={"action": "synced", "hub_reload": False, "cursor_synced": False, "backups": 0, "verified": True},
+            ) as mock_sync,
+        ):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc_main = daemon_loop.main(["--mode", "hybrid", "--apply", "--no-reload", "--no-notify", "--json"])
+            self.assertEqual(rc_main, 0)
+            out = json.loads(buf.getvalue().strip())
+            self.assertTrue(out["ok"])
+            self.assertEqual(out["decision"], "follow_tools")
+            self.assertEqual(out["target_account"], "acct2@example.com")
+            self.assertEqual(mock_sync.call_count, 1)
+            self.assertEqual(mock_sync.call_args[0][0]["email"], "acct2@example.com")
+
+            state_after_main = config.load_state()
+            self.assertNotIn("expired@example.com", state_after_main.get("account_cooldowns", {}))
+            self.assertIn("acct3@example.com", state_after_main.get("account_cooldowns", {}))
+            self.assertEqual((state_after_main.get("last_switch") or {}).get("to"), "acct2@example.com")
+
+            mock_sync.reset_mock()
+            state_direct = {
+                "account_cooldowns": {
+                    "expired2@example.com": {"until": now - 30, "reason": "429"},
+                    "acct3@example.com": {"until": now + 600, "reason": "429"},
+                }
+            }
+            res_direct, rc_direct = switch_decision._evaluate_legacy(
+                self._args(mode="hybrid", source="classic", cli_only=False, no_reload=True),
+                state_direct,
+                now,
+                dry_run=False,
+            )
+            self.assertEqual(rc_direct, 2)
+            self.assertTrue(res_direct["ok"])
+            self.assertEqual(res_direct["decision"], "follow_tools")
+            self.assertEqual(res_direct["target_account"], "acct2@example.com")
+            self.assertEqual(mock_sync.call_count, 1)
+            self.assertEqual(mock_sync.call_args[0][0]["email"], "acct2@example.com")
+            self.assertNotIn("expired2@example.com", state_direct.get("account_cooldowns", {}))
+            self.assertIn("acct3@example.com", state_direct.get("account_cooldowns", {}))
+
+        self.assertIs(switch_decision.prune_cooldowns, quota.prune_cooldowns)
 
 
 if __name__ == "__main__":

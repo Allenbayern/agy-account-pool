@@ -18,7 +18,12 @@ from .config import (
     STALE_SECONDS,
     get_paths,
     is_account_allowed,
+    load_state,
     read_json,
+)
+from .model_entitlement import (
+    is_account_entitlement_eligible,
+    is_dual_model_gate_enabled,
 )
 
 
@@ -851,12 +856,14 @@ def _weekly_priority_key(score):
     return (2, 10**12)
 
 
-def pick_healthy(threshold, exclude_email=None, now=None, group="gemini", cooldowns=None, allow_fallback=False):
+def pick_healthy(threshold, exclude_email=None, now=None, group="gemini", cooldowns=None, allow_fallback=False, state=None):
     now = now if now is not None else time.time()
     cds = cooldowns if isinstance(cooldowns, dict) else {}
     excl = (exclude_email or "").strip().lower()
     norm_group = normalize_group(group)
     safe_floor = max(float(threshold or 0.0), float(SAFE_TARGET_FLOOR))
+    gate_enabled = is_dual_model_gate_enabled()
+    ent_state = state if isinstance(state, dict) else (load_state() if gate_enabled else None)
     table = []
     for acct in list_accounts():
         if not usable(acct):
@@ -908,6 +915,8 @@ def pick_healthy(threshold, exclude_email=None, now=None, group="gemini", cooldo
         em = (acct.get("email") or "").lower()
         if excl and em == excl:
             continue
+        if gate_enabled and not is_account_entitlement_eligible(ent_state, acct, now=now)[0]:
+            continue
         if quarantine_left(cds, em, now, group=group) > 0:
             continue
         if s["known"] and _above_threshold(s["effective_frac"], safe_floor):
@@ -917,6 +926,8 @@ def pick_healthy(threshold, exclude_email=None, now=None, group="gemini", cooldo
         for acct, s in table:
             em = (acct.get("email") or "").lower()
             if excl and em == excl:
+                continue
+            if gate_enabled and not is_account_entitlement_eligible(ent_state, acct, now=now)[0]:
                 continue
             if quarantine_left(cds, em, now, group=group) > 0:
                 continue
@@ -938,6 +949,7 @@ def pick_rotate_candidate(
     group="gemini",
     cooldowns=None,
     gemini_guard=True,
+    state=None,
 ):
     """Pick the best healthy candidate to rotate to, excluding current account.
 
@@ -949,6 +961,8 @@ def pick_rotate_candidate(
     cds = cooldowns if isinstance(cooldowns, dict) else {}
     excl = (exclude_email or "").strip().lower()
     norm_group = normalize_group(group)
+    gate_enabled = is_dual_model_gate_enabled()
+    ent_state = state if isinstance(state, dict) else (load_state() if gate_enabled else None)
 
     fallback_acct, fallback_score, table = pick_healthy(
         threshold,
@@ -957,6 +971,7 @@ def pick_rotate_candidate(
         group=group,
         cooldowns=cds,
         allow_fallback=False,
+        state=ent_state,
     )
     if fallback_acct is None or norm_group == "gemini" or not gemini_guard:
         return fallback_acct, fallback_score, table, None
@@ -964,6 +979,8 @@ def pick_rotate_candidate(
     for acct, s in table:
         em = (acct.get("email") or "").lower()
         if excl and em == excl:
+            continue
+        if gate_enabled and not is_account_entitlement_eligible(ent_state, acct, now=now)[0]:
             continue
         if quarantine_left(cds, em, now, group=group) > 0:
             continue
@@ -1205,12 +1222,15 @@ def pick_healthy_stair(
     min_delta=STAIR_MIN_DELTA,
     active_reset_left_s=None,
     active_priority_band=None,
+    state=None,
 ):
     now = now if now is not None else time.time()
     cds = cooldowns if isinstance(cooldowns, dict) else {}
     excl = (exclude_email or "").strip().lower()
     top_floor = float(stairs[0])
     min_floor = float(stairs[-1])
+    gate_enabled = is_dual_model_gate_enabled()
+    ent_state = state if isinstance(state, dict) else (load_state() if gate_enabled else None)
     table = []
     for acct in list_accounts():
         if not usable(acct):
@@ -1220,6 +1240,8 @@ def pick_healthy_stair(
 
     def _eligible_for_tier(acct, s, tier_floor):
         em = (acct.get("email") or "").lower()
+        if gate_enabled and not is_account_entitlement_eligible(ent_state, acct, now=now)[0]:
+            return False
         if quarantine_left(cds, em, now, group=group) > 0:
             return False
         if not s.get("known"):

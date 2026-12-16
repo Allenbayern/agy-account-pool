@@ -26,8 +26,13 @@ from .config import (
 from .action_audit import DEFAULT_INTERVAL as AUDIT_DEFAULT_INTERVAL
 from .action_audit import ActionAuditor
 from .cooldown_policy import _is_pin_expired, clear_circuit_breaker
+from .model_entitlement import (
+    is_account_entitlement_eligible,
+    summarize_pool_entitlements,
+    sync_pool_entitlements,
+)
 from .monitor import scan_logs_for_events, scan_logs_for_quota_errors
-from .quota import parse_stair_thresholds
+from .quota import list_accounts, parse_stair_thresholds, tools_active_account
 from .quota_probe import (
     _pool_mtime_signature,
     _print_check,
@@ -44,7 +49,7 @@ from .switch_decision import (
     evaluate_pool_once,
     run_jit,
 )
-from .switcher import reap_orphan_sidecars, trigger_acp_reload_async
+from .switcher import cli_identity, reap_orphan_sidecars, trigger_acp_reload_async
 
 CONSECUTIVE_ERROR_ALERT_THRESHOLD = 3
 
@@ -233,6 +238,109 @@ def _build_status_parser():
     return ap
 
 
+def _build_verify_models_parser():
+    ap = argparse.ArgumentParser(
+        prog="agy-account-follow verify-models",
+        description="使用本机已有授权调用账号级只读模型配置接口，核验全池 Hydrogen+Neon 双模型权限",
+    )
+    ap.add_argument("--json", action="store_true", help="以 JSON 输出核验结果")
+    ap.add_argument("--redact", action="store_true", help="脱敏输出账号标识（acct-<sha8>）")
+    ap.add_argument("--cli-only", action="store_true", help="纯 CLI 主锚点模式")
+    ap.add_argument("--force", action="store_true", help="忽略缓存 TTL，强制实时逐号重验")
+    return ap
+
+
+def _handle_verify_models(v_args):
+    from .quota import usable
+
+    now = time.time()
+    with acquire_lock(nonblocking=False):
+        state = load_state()
+        pool = list_accounts()
+        sync_res = sync_pool_entitlements(
+            state,
+            pool,
+            now=now,
+            force=bool(v_args.force),
+            include_external_disabled=True,
+        )
+        if sync_res.get("changed"):
+            save_state(state)
+
+        cli_email, _ = cli_identity()
+        if v_args.cli_only:
+            active_email = cli_email
+        else:
+            desktop_acct, _, meta = tools_active_account("classic")
+            active_email = (desktop_acct or {}).get("email") or meta.get("raw_email") or cli_email
+        by_email = {(a.get("email") or "").strip().lower(): a for a in pool}
+        active_acct = by_email.get((active_email or "").strip().lower())
+        active_elig, active_gate_reason, _ = (
+            is_account_entitlement_eligible(state, active_acct, now=now)
+            if active_acct is not None
+            else (False, "no_active_account", None)
+        )
+        usable_accts = [a for a in pool if usable(a)]
+        usable_ok = [a for a in usable_accts if is_account_entitlement_eligible(state, a, now=now)[0]]
+        all_usable_ok = bool(usable_accts) and len(usable_ok) == len(usable_accts)
+        summary = summarize_pool_entitlements(state, pool, now=now, redact=bool(v_args.redact))
+
+    if not summary["enabled"]:
+        rc = 0
+    elif active_elig and all_usable_ok:
+        rc = 0
+    elif active_elig and len(usable_ok) > 0:
+        rc = 2
+    else:
+        rc = 3
+
+    from .config import account_alias
+    active_out = account_alias(active_email) if (v_args.redact and active_email) else active_email
+    payload = {
+        "schema_version": "pool-dual-model-verify-v1",
+        "exit_code": rc,
+        "active_account": active_out,
+        "active_eligible": bool(active_elig),
+        "active_gate_reason": active_gate_reason,
+        "probed": sync_res.get("probed", 0),
+        "recovered": [account_alias(x) for x in sync_res.get("recovered", [])] if v_args.redact else sync_res.get("recovered", []),
+        "newly_disabled": [account_alias(x) for x in sync_res.get("newly_disabled", [])] if v_args.redact else sync_res.get("newly_disabled", []),
+        "unknown_probed": [account_alias(x) for x in sync_res.get("unknown", [])] if v_args.redact else sync_res.get("unknown", []),
+        "dual_model_gate": summary,
+    }
+    if v_args.json:
+        print(json.dumps(payload, ensure_ascii=False))
+    else:
+        s = summary["summary"]
+        print(
+            "Dual-Model Gate (%s): verified=%d/%d policy_disabled=%d missing=%d unknown=%d probed=%d exit=%d"
+            % (
+                summary["policy"],
+                s["verified_dual_ok"],
+                s["total"],
+                s["policy_disabled"],
+                s["confirmed_missing_required"],
+                s["unknown"],
+                sync_res.get("probed", 0),
+                rc,
+            )
+        )
+        for row in summary["accounts"]:
+            print(
+                "  %-16s status=%-24s H=%-5s N=%-5s policy_disabled=%-5s models=%d (%s)"
+                % (
+                    row["account"],
+                    row["status"],
+                    row["has_hydrogen"],
+                    row["has_neon"],
+                    row["policy_disabled"],
+                    row["total_models"],
+                    row["reason"],
+                )
+            )
+    return rc
+
+
 def _build_quota_parser():
     pol = get_effective_policy()
     ap = argparse.ArgumentParser(
@@ -318,6 +426,10 @@ def main(argv=None):
         else:
             print(format_quota_table(payload))
         return 0
+
+    if argv_list and argv_list[0] == "verify-models":
+        v_args = _build_verify_models_parser().parse_args(argv_list[1:])
+        return _handle_verify_models(v_args)
 
     ap = build_parser()
     args = ap.parse_args(argv_list)
