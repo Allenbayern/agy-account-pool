@@ -49,6 +49,15 @@ from .switch_decision import (
     evaluate_pool_once,
     run_jit,
 )
+from .work_lease import (
+    WorkLeaseBlockedError,
+    WorkLeaseManager,
+    gate_switch_locked,
+    get_work_lease_manager,
+    get_work_lease_status_readonly,
+    reconcile_work_lease_locked,
+    refresh_credentials_baseline_locked,
+)
 
 __all__ = [
     "CONSECUTIVE_ERROR_ALERT_THRESHOLD",
@@ -70,6 +79,8 @@ __all__ = [
     "_quarantine_secs_from_score",
     "_resolve_pin_ttl",
     "_safe_sync_cli_only",
+    "WorkLeaseBlockedError",
+    "WorkLeaseManager",
     "argparse",
     "build_parser",
     "classify_available_models",
@@ -77,12 +88,17 @@ __all__ = [
     "fetch_account_models_readonly",
     "format_quota_table",
     "format_status_table",
+    "gate_switch_locked",
+    "get_work_lease_manager",
+    "get_work_lease_status_readonly",
     "is_account_entitlement_eligible",
     "is_active_account_confirmed_invalid",
     "is_dual_model_gate_enabled",
     "main",
     "probe_model_quota",
     "probe_pool_status",
+    "reconcile_work_lease_locked",
+    "refresh_credentials_baseline_locked",
     "resolve_model_group",
     "run_jit",
     "run_watch",

@@ -2,10 +2,13 @@
 """Watch daemon state machine, self-healing, failure alerting, and CLI entrypoint."""
 
 import argparse
+import copy
 import errno
 import fcntl
+import hashlib
 import json
 import os
+import pathlib
 import signal
 import sys
 import time
@@ -18,6 +21,8 @@ from .config import (
     emit_failure_alert,
     get_effective_policy,
     get_paths,
+    get_work_lease_toggle_info,
+    is_work_lease_enabled,
     load_state,
     log,
     redact_text,
@@ -50,8 +55,62 @@ from .switch_decision import (
     run_jit,
 )
 from .switcher import cli_identity, reap_orphan_sidecars, trigger_acp_reload_async
+from .work_lease import (
+    check_argv_for_forbidden_secrets,
+    get_work_lease_manager,
+    get_work_lease_status_readonly,
+    reconcile_work_lease_locked,
+)
 
 CONSECUTIVE_ERROR_ALERT_THRESHOLD = 3
+WORK_LEASE_CAPABILITIES = [
+    "work_lease_v1",
+    "dual_model_gate_v1",
+    "deploy_preflight_v1",
+    "verify_models_lockfree_probe_v1",
+]
+
+
+def _self_start_ticks():
+    try:
+        raw = pathlib.Path("/proc/self/stat").read_text(encoding="utf-8", errors="replace")
+        rparen = raw.rfind(")")
+        if rparen >= 0:
+            fields = raw[rparen + 2 :].split()
+            if len(fields) > 19:
+                return int(fields[19])
+    except Exception:
+        pass
+    return 0
+
+
+def compute_code_fingerprint():
+    lib_dir = pathlib.Path(__file__).resolve().parent
+    h = hashlib.sha256()
+    files = sorted(lib_dir.glob("*.py"))
+    entry = lib_dir.parent / "agy-account-follow"
+    if entry.is_file():
+        files.append(entry)
+    for fp in files:
+        h.update(fp.name.encode("utf-8"))
+        h.update(b"\x00")
+        h.update(fp.read_bytes())
+        h.update(b"\n")
+    return h.hexdigest()
+
+
+def _build_daemon_runtime(daemon_start_ts, daemon_start_ticks, code_fingerprint, cli_only):
+    enabled, source = get_work_lease_toggle_info()
+    return {
+        "watch_pid": os.getpid(),
+        "watch_started_at": float(daemon_start_ts),
+        "watch_start_ticks": int(daemon_start_ticks),
+        "code_capabilities": list(WORK_LEASE_CAPABILITIES),
+        "code_fingerprint": str(code_fingerprint),
+        "work_lease_enabled": bool(enabled),
+        "work_lease_toggle_source": str(source),
+        "cli_only": bool(cli_only),
+    }
 
 
 def run_watch(args):
@@ -99,10 +158,13 @@ def run_watch(args):
     )
 
     daemon_start_ts = time.time()
+    daemon_start_ticks = _self_start_ticks()
+    daemon_code_fp = compute_code_fingerprint()
     init_trigger_reload = False
     with acquire_lock(nonblocking=False):
         st = load_state()
         st["daemon_start_ts"] = int(daemon_start_ts)
+        st["daemon_runtime"] = _build_daemon_runtime(daemon_start_ts, daemon_start_ticks, daemon_code_fp, cli_only)
         scan_logs_for_events(
             st,
             now=daemon_start_ts,
@@ -111,16 +173,17 @@ def run_watch(args):
             extra_logs=extra_logs,
             daemon_start_ts=daemon_start_ts,
         )
-        init_res = evaluate_pool_once(
-            args,
-            st,
-            now=time.time(),
-            dry_run=False,
-            init_log_eof=True,
-            pre_hits=[],
-            pre_fatal_hits=[],
-        )
-        init_trigger_reload = bool(init_res.get("action") == "switched" or init_res.get("acp_reload_requested"))
+        save_state(st)
+    init_res = evaluate_pool_once(
+        args,
+        st,
+        now=time.time(),
+        dry_run=False,
+        init_log_eof=True,
+        pre_hits=[],
+        pre_fatal_hits=[],
+    )
+    init_trigger_reload = bool(init_res.get("action") == "switched" or init_res.get("acp_reload_requested"))
     if init_trigger_reload:
         trigger_acp_reload_async()
 
@@ -134,6 +197,7 @@ def run_watch(args):
         log("WATCH 动号审计已挂载 (unit=%s, interval=%ds)" % (auditor.unit, audit_interval))
     consecutive_errors = 0
     alert_sent = False
+    wl_prev_held = False
 
     try:
         while not flags["stop"]:
@@ -153,8 +217,16 @@ def run_watch(args):
 
                 trigger_reload = False
                 with acquire_lock(nonblocking=False):
+                    wl_st = reconcile_work_lease_locked()
+                    wl_now_held = bool(wl_st and wl_st.get("work_lease") is not None)
+                    wl_reclaimed = wl_prev_held and (not wl_now_held)
+                    wl_prev_held = wl_now_held
                     state = load_state()
+                    prev_runtime = copy.deepcopy(state.get("daemon_runtime"))
+                    new_runtime = _build_daemon_runtime(daemon_start_ts, daemon_start_ticks, daemon_code_fp, cli_only)
                     state["daemon_start_ts"] = int(daemon_start_ts)
+                    state["daemon_runtime"] = new_runtime
+                    runtime_changed = (prev_runtime != new_runtime)
                     hits, fatal_hits = scan_logs_for_events(
                         state,
                         now=now,
@@ -174,22 +246,23 @@ def run_watch(args):
                         or bool(state.get("pending_switch"))
                         or pin_expired
                         or due_full
+                        or wl_reclaimed
                     )
-                    if need_eval:
-                        res = evaluate_pool_once(
-                            args,
-                            state,
-                            now=now,
-                            dry_run=False,
-                            init_log_eof=True,
-                            pre_hits=hits,
-                            pre_fatal_hits=fatal_hits,
-                        )
-                        trigger_reload = bool(res.get("action") == "switched" or res.get("acp_reload_requested"))
-                        last_full_ts = now
-                        flags["wake"] = False
-                    else:
+                    if runtime_changed or not need_eval:
                         save_state(state)
+                if need_eval:
+                    res = evaluate_pool_once(
+                        args,
+                        state,
+                        now=now,
+                        dry_run=False,
+                        init_log_eof=True,
+                        pre_hits=hits,
+                        pre_fatal_hits=fatal_hits,
+                    )
+                    trigger_reload = bool(res.get("action") == "switched" or res.get("acp_reload_requested"))
+                    last_full_ts = now
+                    flags["wake"] = False
                 if trigger_reload:
                     trigger_acp_reload_async()
                 if auditor is not None and (now - last_audit_ts) >= audit_interval:
@@ -254,17 +327,36 @@ def _handle_verify_models(v_args):
     from .quota import usable
 
     now = time.time()
+    # Read snapshot under short lock, run network probes OUTSIDE lock, then merge under short lock.
+    with acquire_lock(nonblocking=False):
+        state_snap = copy.deepcopy(load_state())
+        pool = list_accounts()
+
+    sync_res = sync_pool_entitlements(
+        state_snap,
+        pool,
+        now=now,
+        force=bool(v_args.force),
+        include_external_disabled=True,
+    )
+
+    probed_emails = set((sync_res.get("reasons") or {}).keys())
+    snap_accts = ((state_snap.get("entitlement_gate") or {}).get("accounts") or {})
+
     with acquire_lock(nonblocking=False):
         state = load_state()
-        pool = list_accounts()
-        sync_res = sync_pool_entitlements(
-            state,
-            pool,
-            now=now,
-            force=bool(v_args.force),
-            include_external_disabled=True,
-        )
-        if sync_res.get("changed"):
+        if sync_res.get("changed") and probed_emails:
+            eg = state.setdefault("entitlement_gate", {})
+            if not isinstance(eg, dict):
+                eg = {}
+                state["entitlement_gate"] = eg
+            eg_accts = eg.setdefault("accounts", {})
+            if not isinstance(eg_accts, dict):
+                eg_accts = {}
+                eg["accounts"] = eg_accts
+            for em in probed_emails:
+                if em in snap_accts:
+                    eg_accts[em] = snap_accts[em]
             save_state(state)
 
         cli_email, _ = cli_identity()
@@ -384,6 +476,7 @@ def build_parser():
     ap.add_argument("--quarantine-seconds", type=int, default=None, help="--rotate 显式指定原号冷却秒数（0 表示不写入冷却）")
     ap.add_argument("--respect-busy", action="store_true", help="--rotate 切号前检查桌面端是否在流式生成")
     ap.add_argument("--force-desktop", action="store_true", help="--rotate 无视 --respect-busy 强制双端切号")
+    ap.add_argument("--force-preempt", action="store_true", help="--rotate/--switch-to 抢占在途租约：仅转 DRAINING 拒新工并等待排空，绝不立即切号")
     ap.add_argument("--mode", choices=["pool", "follow", "quota", "hybrid"], default="pool")
     ap.add_argument("--source", choices=["classic", "auto", "agy-binding", "target"], default=None)
     ap.add_argument("--group", default=pol["group"], help="监控额度分组（默认 gemini）")
@@ -407,8 +500,187 @@ def build_parser():
     return ap
 
 
+def _read_lease_stdin_json():
+    if sys.stdin is None:
+        return {}
+    try:
+        if sys.stdin.isatty():
+            return {}
+        raw = sys.stdin.read()
+    except Exception:
+        return {}
+    raw = (raw or "").strip()
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {"__invalid_json__": True}
+
+
+def _emit_lease_result(payload, as_json):
+    if as_json:
+        print(json.dumps(payload, ensure_ascii=False))
+    else:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return int(payload.get("rc", 0 if payload.get("ok") else 1))
+
+
+def _handle_lease_cli(sub_argv):
+    ap = argparse.ArgumentParser(
+        prog="agy-account-follow lease",
+        description="CLI work_lease 租约管理（acquire/renew/release/status/recover；token 仅走 stdin JSON）",
+    )
+    sub = ap.add_subparsers(dest="lease_cmd", required=True)
+
+    p_acq = sub.add_parser("acquire", help="申请独占 CLI 凭据租约")
+    p_acq.add_argument("--ticket-id", required=True)
+    p_acq.add_argument("--holder-pid", type=int, required=True)
+    p_acq.add_argument("--holder-pgid", type=int, required=True)
+    p_acq.add_argument("--ttl", type=float, default=None)
+    p_acq.add_argument("--max-total-ttl", type=float, default=None)
+    p_acq.add_argument("--stop-reserve", type=float, default=None)
+    p_acq.add_argument("--expected-scope", default=None)
+    p_acq.add_argument("--expected-account", default=None)
+    p_acq.add_argument("--no-require-cgroup-v2", action="store_true")
+    p_acq.add_argument("--json", action="store_true")
+
+    p_ren = sub.add_parser("renew", help="续期活跃租约（通过 stdin JSON 传入 lease_id + lease_token）")
+    p_ren.add_argument("--lease-id", default=None)
+    p_ren.add_argument("--generation", type=int, default=None)
+    p_ren.add_argument("--extend-sec", type=float, default=None)
+    p_ren.add_argument("--json", action="store_true")
+
+    p_rel = sub.add_parser("release", help="释放租约（通过 stdin JSON 传入 lease_id + lease_token）")
+    p_rel.add_argument("--lease-id", default=None)
+    p_rel.add_argument("--generation", type=int, default=None)
+    p_rel.add_argument("--json", action="store_true")
+
+    p_st = sub.add_parser("status", help="查看当前租约与 cgroup 存活状态")
+    p_st.add_argument("--readonly", action="store_true")
+    p_st.add_argument("--json", action="store_true")
+
+    p_rec = sub.add_parser("recover", help="受控人工解封 QUARANTINED 隔离态")
+    p_rec.add_argument("--confirm-operator", action="store_true")
+    p_rec.add_argument("--reason", default="")
+    p_rec.add_argument("--json", action="store_true")
+
+    p_rb = sub.add_parser("rollback-check", help="回滚前只读门禁检查（拒绝 ACTIVE/DRAINING/QUARANTINED/UNKNOWN）")
+    p_rb.add_argument("--json", action="store_true")
+
+    p_rba = sub.add_parser("rollback-apply", help="受控回滚执行：先 rollback-check 再反向 --fuzz=0 补丁并核对基线哈希")
+    p_rba.add_argument("--repo-dir", required=True)
+    p_rba.add_argument("--repo-key", required=True, choices=["agy-account-pool", "ruoyu-film-daily", "host-wrappers"])
+    p_rba.add_argument("--manifest", required=True)
+    p_rba.add_argument("--patch", required=True)
+    p_rba.add_argument("--dry-run", action="store_true")
+    p_rba.add_argument("--json", action="store_true")
+
+    try:
+        l_args = ap.parse_args(sub_argv)
+    except SystemExit as exc:
+        return int(exc.code) if isinstance(exc.code, int) else 2
+
+    mgr = get_work_lease_manager()
+    cmd = l_args.lease_cmd
+    if cmd == "status":
+        payload = get_work_lease_status_readonly() if l_args.readonly else mgr.status()
+        return _emit_lease_result(payload, l_args.json)
+
+    if cmd == "acquire":
+        payload = mgr.acquire(
+            ticket_id=l_args.ticket_id,
+            holder_pid=l_args.holder_pid,
+            holder_pgid=l_args.holder_pgid,
+            ttl_sec=l_args.ttl,
+            max_total_ttl_sec=l_args.max_total_ttl,
+            stop_reserve_sec=l_args.stop_reserve,
+            expected_scope_unit=l_args.expected_scope,
+            require_cgroup_v2=not bool(l_args.no_require_cgroup_v2),
+            expected_account_alias=l_args.expected_account,
+        )
+        return _emit_lease_result(payload, l_args.json)
+
+    if cmd in ("renew", "release"):
+        stdin_obj = _read_lease_stdin_json()
+        if stdin_obj.get("__invalid_json__"):
+            return _emit_lease_result({"ok": False, "rc": 2, "reason": "invalid_stdin_json"}, l_args.json)
+        lease_id = l_args.lease_id or stdin_obj.get("lease_id") or ""
+        lease_token = stdin_obj.get("lease_token") or ""
+        generation = l_args.generation if l_args.generation is not None else stdin_obj.get("generation")
+        if not lease_id or not lease_token:
+            return _emit_lease_result({"ok": False, "rc": 2, "reason": "stdin_lease_credentials_required"}, l_args.json)
+        if cmd == "renew":
+            extend_sec = l_args.extend_sec if l_args.extend_sec is not None else stdin_obj.get("extend_sec")
+            payload = mgr.renew(
+                lease_id=str(lease_id),
+                lease_token=str(lease_token),
+                extend_sec=float(extend_sec) if extend_sec is not None else None,
+                generation=int(generation) if generation is not None else None,
+            )
+        else:
+            payload = mgr.release(
+                lease_id=str(lease_id),
+                lease_token=str(lease_token),
+                generation=int(generation) if generation is not None else None,
+            )
+        return _emit_lease_result(payload, l_args.json)
+
+    if cmd == "recover":
+        payload = mgr.operator_recover(
+            confirm_operator=bool(l_args.confirm_operator),
+            reason=l_args.reason,
+        )
+        return _emit_lease_result(payload, l_args.json)
+
+    if cmd == "rollback-check":
+        from .deploy_gate import check_rollback_gate
+        payload = check_rollback_gate(mgr=mgr)
+        return _emit_lease_result(payload, l_args.json)
+
+    if cmd == "rollback-apply":
+        from .deploy_gate import strict_rollback_with_manifest
+        manifest = json.loads(pathlib.Path(l_args.manifest).read_text(encoding="utf-8"))
+        payload = strict_rollback_with_manifest(
+            pathlib.Path(l_args.repo_dir),
+            l_args.repo_key,
+            manifest,
+            pathlib.Path(l_args.patch),
+            dry_run=bool(l_args.dry_run),
+            mgr=mgr,
+        )
+        return _emit_lease_result(payload, l_args.json)
+
+    return 2
+
+
 def main(argv=None):
     argv_list = list(sys.argv[1:] if argv is None else argv)
+    bad_secret_reason = check_argv_for_forbidden_secrets(argv_list)
+    if bad_secret_reason:
+        err_payload = {"ok": False, "rc": 2, "reason": bad_secret_reason}
+        if "--json" in argv_list:
+            print(json.dumps(err_payload, ensure_ascii=False))
+        else:
+            print("ERROR %s: lease token must be passed via stdin JSON, never in argv" % bad_secret_reason, file=sys.stderr)
+        return 2
+
+    if argv_list and argv_list[0] == "lease":
+        return _handle_lease_cli(argv_list[1:])
+
+    if argv_list and argv_list[0] == "preflight":
+        from .deploy_gate import handle_preflight_cli
+        return handle_preflight_cli(argv_list[1:])
+
+    if argv_list and argv_list[0] == "apply-manifest":
+        from .deploy_gate import handle_apply_manifest_cli
+        return handle_apply_manifest_cli(argv_list[1:])
+
+    if argv_list and argv_list[0] == "rollback-manifest":
+        from .deploy_gate import handle_rollback_manifest_cli
+        return handle_rollback_manifest_cli(argv_list[1:])
+
     if argv_list and argv_list[0] == "status":
         s_args = _build_status_parser().parse_args(argv_list[1:])
         payload = probe_pool_status(s_args)
@@ -492,7 +764,7 @@ def main(argv=None):
     with acquire_lock(nonblocking=False):
         reap_orphan_sidecars()
         state = load_state()
-        status = evaluate_pool_once(args, state, now=time.time(), dry_run=False, init_log_eof=True)
+    status = evaluate_pool_once(args, state, now=time.time(), dry_run=False, init_log_eof=True)
     if status.get("action") == "switched" or status.get("acp_reload_requested"):
         trigger_acp_reload_async()
     if args.json:

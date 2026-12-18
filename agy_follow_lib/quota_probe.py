@@ -32,6 +32,7 @@ from .quota import (
     usable,
 )
 from .switcher import cli_identity
+from .work_lease import get_work_lease_status_readonly
 
 STATUS_SCHEMA_VERSION = "pool-status-v1"
 QUOTA_SCHEMA_VERSION = "pool-quota-v1"
@@ -335,6 +336,7 @@ def probe_pool_status(args=None, state=None, now=None):
         },
         "manual_pin": _format_manual_pin_status(ctx["work_state"].get("manual_pin"), now=now_ts),
         "circuit_breaker": get_circuit_breaker_status(ctx["work_state"], now=now_ts),
+        "work_lease": get_work_lease_status_readonly(),
         "dual_model_gate": summarize_pool_entitlements(ctx["work_state"], ctx["accounts"], now=now_ts),
         "pool_summary": {
             "total": len(acct_rows),

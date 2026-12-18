@@ -10,6 +10,7 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -217,11 +218,19 @@ class TestPhase4aModularAndContracts(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("error", res)
 
-        # Concurrent nonblocking lock contention: second caller must observe False
+        # Same-thread reentrancy covers nonblocking=True (P2-1), while another thread still observes False
         with config.acquire_lock(nonblocking=False) as first:
             self.assertTrue(first)
-            with config.acquire_lock(nonblocking=True) as second:
-                self.assertFalse(second)
+            with config.acquire_lock(nonblocking=True) as reentrant:
+                self.assertTrue(reentrant)
+            other_res = []
+            def _try_other():
+                with config.acquire_lock(nonblocking=True) as got:
+                    other_res.append(got)
+            t = threading.Thread(target=_try_other)
+            t.start()
+            t.join(timeout=5.0)
+            self.assertEqual(other_res, [False])
 
     def test_5_cross_platform_log_rotation_and_alert_hook_and_templates(self):
         os.environ["AGY_FOLLOW_LOG_MAX_BYTES"] = "80"

@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import sys
+import threading
 import time
 
 SCOPE = (
@@ -29,6 +30,14 @@ LOG_MAX_BYTES = 2 * 1024 * 1024
 LOG_MAX_BACKUPS = 3
 DEFAULT_MANUAL_PIN_TTL_SECONDS = 7200
 
+WORK_LEASE_ENABLED_DEFAULT = False
+WORK_LEASE_DEFAULT_TTL_SECONDS = 900
+WORK_LEASE_MIN_TTL_SECONDS = 30
+WORK_LEASE_MAX_TTL_SECONDS = 1800
+WORK_LEASE_MAX_TOTAL_TTL_SECONDS = 3600
+WORK_LEASE_STOP_RESERVE_SECONDS = 60
+WORK_LEASE_RENEW_STEP_SECONDS = 600
+
 DEFAULT_GEMINI_STAIR_THRESHOLDS = (0.20, 0.10, 0.05, 0.00)
 STAIR_BURN_THROUGH_SECONDS = 7200
 STAIR_MIN_DELTA = 0.03
@@ -43,6 +52,7 @@ SAFE_TARGET_FLOOR = float(os.environ.get("AGY_SAFE_TARGET_FLOOR", "0.05"))
 
 _REDACT_RE = re.compile(
     r"(ya29\.[A-Za-z0-9._-]+|1//[A-Za-z0-9._-]+|eyJ[A-Za-z0-9._-]+|"
+    r"wl_tok_[A-Za-z0-9._-]+|SYNTH_SECRET_[A-Za-z0-9._-]+|"
     r"Bearer\s+\S+|#t=\S+|token[\"=: ]+\S+|secret[\"=: ]+\S+|password[\"=: ]+\S+)",
     re.I,
 )
@@ -130,8 +140,34 @@ def get_paths():
         "AT_BIN": _env_path("AGY_AT_BIN", "AT_BIN", os.path.join(home, ".local", "bin", "antigravity-tools")),
         "LOCK_PATH": _env_path("AGY_LOCK_PATH", "LOCK_PATH", os.path.join(cache_dir, "agy-follow.lock")),
         "STATE_PATH": _env_path("AGY_STATE_PATH", "STATE_PATH", os.path.join(cache_dir, "agy-follow-state.json")),
+        "WORK_LEASE_PATH": _env_path("AGY_WORK_LEASE_PATH", "WORK_LEASE_PATH", os.path.join(cache_dir, "work_lease.json")),
         "CONFIG_PATH": _env_path("AGY_FOLLOW_CONFIG", "AGY_CONFIG_PATH", config_default),
     }
+
+
+def get_work_lease_toggle_info(user_cfg=None):
+    raw_env = os.environ.get("AGY_WORK_LEASE_ENABLED")
+    if raw_env is not None and str(raw_env).strip() != "":
+        val = str(raw_env).strip().lower()
+        if val in ("1", "true", "yes", "on"):
+            return True, "env:AGY_WORK_LEASE_ENABLED"
+        if val in ("0", "false", "no", "off"):
+            return False, "env:AGY_WORK_LEASE_ENABLED"
+    cfg = user_cfg if isinstance(user_cfg, dict) else load_user_config()
+    if "work_lease_enabled" in cfg and cfg["work_lease_enabled"] is not None:
+        raw_cfg = cfg["work_lease_enabled"]
+        if isinstance(raw_cfg, bool):
+            return raw_cfg, "config:work_lease_enabled"
+        if isinstance(raw_cfg, (int, float)):
+            return bool(raw_cfg), "config:work_lease_enabled"
+        if isinstance(raw_cfg, str):
+            return raw_cfg.strip().lower() in ("1", "true", "yes", "on"), "config:work_lease_enabled"
+    return WORK_LEASE_ENABLED_DEFAULT, "default"
+
+
+def is_work_lease_enabled(user_cfg=None):
+    enabled, _ = get_work_lease_toggle_info(user_cfg=user_cfg)
+    return enabled
 
 
 def load_user_config():
@@ -455,9 +491,50 @@ def save_state(state):
         pass
 
 
+_LOCK_TLS = threading.local()
+
+
+def is_lock_held():
+    lock_path = os.path.abspath(get_paths()["LOCK_PATH"])
+    held = getattr(_LOCK_TLS, "held_paths", None) or {}
+    if held.get(lock_path, 0) > 0:
+        return True
+    if not os.path.exists(lock_path):
+        return False
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EAGAIN):
+                return True
+            raise
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        return False
+    finally:
+        os.close(fd)
+
+
 @contextmanager
 def acquire_lock(nonblocking=False):
-    lock_path = get_paths()["LOCK_PATH"]
+    lock_path = os.path.abspath(get_paths()["LOCK_PATH"])
+    held = getattr(_LOCK_TLS, "held_paths", None)
+    if held is None:
+        held = {}
+        _LOCK_TLS.held_paths = held
+    if held.get(lock_path, 0) > 0:
+        held[lock_path] += 1
+        try:
+            yield True
+        finally:
+            held[lock_path] -= 1
+            if held[lock_path] <= 0:
+                held.pop(lock_path, None)
+        return
+
     os.makedirs(os.path.dirname(lock_path), exist_ok=True)
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     flags = fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0)
@@ -466,6 +543,7 @@ def acquire_lock(nonblocking=False):
         try:
             fcntl.flock(fd, flags)
             locked = True
+            held[lock_path] = 1
         except OSError as exc:
             if nonblocking and exc.errno in (errno.EACCES, errno.EAGAIN):
                 yield False
@@ -474,6 +552,7 @@ def acquire_lock(nonblocking=False):
         yield True
     finally:
         if locked:
+            held.pop(lock_path, None)
             try:
                 fcntl.flock(fd, fcntl.LOCK_UN)
             except OSError:

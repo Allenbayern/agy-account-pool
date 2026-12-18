@@ -10,11 +10,13 @@ from .config import (
     MIN_QUARANTINE_SECONDS,
     MIN_SWITCH_INTERVAL_ERROR,
     account_alias,
+    acquire_lock,
     emit_failure_alert,
     get_effective_policy,
     log,
     redact_text,
 )
+from .work_lease import gate_switch_locked
 from .quota import (
     _group_low_reset_times,
     account_cooldown_until_set,
@@ -75,22 +77,31 @@ def _quarantine_secs_from_score(score, now, hit_reset_secs=None):
 
 def _safe_sync_cli_only(acct, from_email, no_reload=False, sync_cursor_flag=True, force=False):
     want_email = acct.get("email")
-    try:
-        res = sync_cli_only(
-            acct,
-            no_reload=no_reload,
-            sync_cursor_flag=sync_cursor_flag,
-            force=force,
-        )
-    except RuntimeError as exc:
-        err = redact_text(exc)
-        log("ERROR CLI 凭据预检失败 (%s -> %s): %s" % (from_email, want_email, err))
-        return False, {"error": err}
-    if not res.get("verified", True):
-        err = "CLI 凭据写入后回读校验失败"
-        log("ERROR %s (%s -> %s)" % (err, from_email, want_email))
-        return False, {"error": err}
-    return True, res
+    with acquire_lock(nonblocking=False):
+        gate = gate_switch_locked("low_level:_safe_sync_cli_only", trigger_reason="low_level_sync")
+        if not gate.get("allowed"):
+            return False, {
+                "error": gate.get("reason"),
+                "work_lease_blocked": True,
+                "action": "none",
+                "acp_reload_requested": False,
+            }
+        try:
+            res = sync_cli_only(
+                acct,
+                no_reload=no_reload,
+                sync_cursor_flag=sync_cursor_flag,
+                force=force,
+            )
+        except RuntimeError as exc:
+            err = redact_text(exc)
+            log("ERROR CLI 凭据预检失败 (%s -> %s): %s" % (from_email, want_email, err))
+            return False, {"error": err}
+        if not res.get("verified", True):
+            err = "CLI 凭据写入后回读校验失败"
+            log("ERROR %s (%s -> %s)" % (err, from_email, want_email))
+            return False, {"error": err}
+        return True, res
 
 
 def _resolve_pin_ttl(args):

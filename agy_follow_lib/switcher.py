@@ -12,6 +12,7 @@ import time
 
 from .config import (
     SCOPE,
+    acquire_lock,
     atomic_write_json,
     backup_file,
     get_effective_policy,
@@ -23,6 +24,11 @@ from .config import (
     save_state,
 )
 from .monitor import advance_log_cursors_to_eof
+from .work_lease import (
+    WorkLeaseBlockedError,
+    gate_switch_locked,
+    refresh_credentials_baseline_locked,
+)
 
 
 def decode_email(id_token):
@@ -180,6 +186,14 @@ def trigger_acp_reload_async():
     """Spawn agy-acp-reload asynchronously (caller MUST invoke outside acquire_lock)."""
     if os.environ.get("AGY_NO_ACP_RELOAD") == "1" or os.environ.get("AGY_NO_RELOAD_SIGNAL") == "1":
         return False
+    from .work_lease import get_work_lease_status_readonly
+    wl_st = get_work_lease_status_readonly()
+    if (
+        not wl_st.get("ok", True)
+        or wl_st.get("work_lease") is not None
+        or wl_st.get("state") in ("ACTIVE", "DRAINING", "QUARANTINED")
+    ):
+        return False
     reload_cfg = get_effective_policy().get("acp_reload") or {}
     if not reload_cfg.get("enabled", True):
         return False
@@ -211,18 +225,22 @@ def bump_hub_reload(email):
 
 
 def sync_cursor(acct):
-    accounts_index = get_paths()["ACCOUNTS_INDEX"]
-    idx = read_json(accounts_index)
-    if not isinstance(idx, dict):
-        return False
-    want = acct.get("id")
-    if not want or idx.get("current_agy_account_id") == want:
-        return False
-    backup_file(accounts_index)
-    idx["current_agy_account_id"] = want
-    atomic_write_json(accounts_index, idx)
-    log("CURSOR current_agy_account_id -> %s (%s)" % (want, acct.get("email")))
-    return True
+    with acquire_lock(nonblocking=False):
+        gate = gate_switch_locked("low_level:sync_cursor", trigger_reason="cursor_sync")
+        if not gate.get("allowed"):
+            return False
+        accounts_index = get_paths()["ACCOUNTS_INDEX"]
+        idx = read_json(accounts_index)
+        if not isinstance(idx, dict):
+            return False
+        want = acct.get("id")
+        if not want or idx.get("current_agy_account_id") == want:
+            return False
+        backup_file(accounts_index)
+        idx["current_agy_account_id"] = want
+        atomic_write_json(accounts_index, idx)
+        log("CURSOR current_agy_account_id -> %s (%s)" % (want, acct.get("email")))
+        return True
 
 
 def reap_orphan_sidecars():
@@ -285,36 +303,42 @@ def reap_orphan_sidecars():
 
 
 def sync_cli_only(acct, no_reload=False, sync_cursor_flag=True, force=False):
-    want_email = acct.get("email")
-    have_email, _ = cli_identity()
-    in_sync = bool(have_email) and have_email.strip().lower() == (want_email or "").strip().lower()
+    with acquire_lock(nonblocking=False):
+        gate = gate_switch_locked("low_level:sync_cli_only", trigger_reason="low_level_sync")
+        if not gate.get("allowed"):
+            raise WorkLeaseBlockedError("low_level:sync_cli_only", gate)
+        want_email = acct.get("email")
+        have_email, _ = cli_identity()
+        in_sync = bool(have_email) and have_email.strip().lower() == (want_email or "").strip().lower()
 
-    if in_sync and not force:
+        if in_sync and not force:
+            cursor_synced = sync_cursor(acct) if sync_cursor_flag else False
+            return {"action": "none", "hub_reload": False, "cursor_synced": cursor_synced, "backups": 0, "verified": True}
+
+        payloads = desired_payloads(acct)
         cursor_synced = sync_cursor(acct) if sync_cursor_flag else False
-        return {"action": "none", "hub_reload": False, "cursor_synced": cursor_synced, "backups": 0, "verified": True}
+        backups = []
+        for path, payload in payloads.items():
+            b = backup_file(path)
+            if b:
+                backups.append(b)
+            atomic_write_json(path, payload)
 
-    payloads = desired_payloads(acct)
-    cursor_synced = sync_cursor(acct) if sync_cursor_flag else False
-    backups = []
-    for path, payload in payloads.items():
-        b = backup_file(path)
-        if b:
-            backups.append(b)
-        atomic_write_json(path, payload)
+        refresh_credentials_baseline_locked()
 
-    verify_email, _ = cli_identity()
-    verified = bool(verify_email) and verify_email.strip().lower() == (want_email or "").strip().lower()
-    if not verified:
-        log("ERROR CLI 凭据写入后回读校验失败: want=%s got=%s" % (want_email, verify_email or "?"))
+        verify_email, _ = cli_identity()
+        verified = bool(verify_email) and verify_email.strip().lower() == (want_email or "").strip().lower()
+        if not verified:
+            log("ERROR CLI 凭据写入后回读校验失败: want=%s got=%s" % (want_email, verify_email or "?"))
 
-    reloaded = False if (no_reload or not verified) else bump_hub_reload(want_email)
-    return {
-        "action": "synced",
-        "hub_reload": reloaded,
-        "cursor_synced": cursor_synced,
-        "backups": len(backups),
-        "verified": verified,
-    }
+        reloaded = False if (no_reload or not verified) else bump_hub_reload(want_email)
+        return {
+            "action": "synced",
+            "hub_reload": reloaded,
+            "cursor_synced": cursor_synced,
+            "backups": len(backups),
+            "verified": verified,
+        }
 
 
 def switch_classic_via_tools(acct, timeout=30):
@@ -376,58 +400,67 @@ def switch_desktop_and_cli(
 ):
     now = now if now is not None else time.time()
     want_email = acct.get("email")
-    try:
-        desired_payloads(acct)
-    except RuntimeError as exc:
-        err = redact_text(exc)
-        log("ERROR 切换前凭据校验失败 (%s -> %s): %s" % (from_email, want_email, err))
-        return False, {"error": err}
-
-    if not cli_only:
-        ok, err = switch_classic_via_tools(acct)
-        if not ok:
-            log("ERROR Classic 切换失败 (%s -> %s): %s" % (from_email, want_email, err))
+    with acquire_lock(nonblocking=False):
+        gate = gate_switch_locked("low_level:switch_desktop_and_cli", trigger_reason="low_level_switch")
+        if not gate.get("allowed"):
+            return False, {
+                "error": gate.get("reason"),
+                "work_lease_blocked": True,
+                "action": "none",
+                "acp_reload_requested": False,
+            }
+        try:
+            desired_payloads(acct)
+        except RuntimeError as exc:
+            err = redact_text(exc)
+            log("ERROR 切换前凭据校验失败 (%s -> %s): %s" % (from_email, want_email, err))
             return False, {"error": err}
 
-    cli_res = sync_cli_only(acct, no_reload=no_reload, sync_cursor_flag=sync_cursor_flag, force=force)
-    if not cli_res.get("verified", True):
-        err = "CLI 凭据写入后回读校验失败"
-        log("ERROR %s (%s -> %s)" % (err, from_email, want_email))
-        return False, {"error": err}
+        if not cli_only:
+            ok, err = switch_classic_via_tools(acct)
+            if not ok:
+                log("ERROR Classic 切换失败 (%s -> %s): %s" % (from_email, want_email, err))
+                return False, {"error": err}
 
-    reap_orphan_sidecars()
-    advance_log_cursors_to_eof(state, cli_only=cli_only, extra_logs=extra_logs)
+        cli_res = sync_cli_only(acct, no_reload=no_reload, sync_cursor_flag=sync_cursor_flag, force=force)
+        if not cli_res.get("verified", True):
+            err = "CLI 凭据写入后回读校验失败"
+            log("ERROR %s (%s -> %s)" % (err, from_email, want_email))
+            return False, {"error": err}
 
-    state["last_switch_ts"] = int(now)
-    state["last_switch"] = {
-        "from": from_email,
-        "to": want_email,
-        "trigger": trigger,
-        "ts": int(now),
-        "cli_only": bool(cli_only),
-    }
-    if not cli_only and want_email:
-        state["last_observed_desktop_email"] = want_email
-    state.pop("pending_switch", None)
-    save_state(state)
+        reap_orphan_sidecars()
+        advance_log_cursors_to_eof(state, cli_only=cli_only, extra_logs=extra_logs)
 
-    if notify and sys.platform == "darwin":
-        notify_macos(
-            "Antigravity 账号已切换",
-            "%s -> %s (%s)" % (from_email or "?", want_email, trigger),
+        state["last_switch_ts"] = int(now)
+        state["last_switch"] = {
+            "from": from_email,
+            "to": want_email,
+            "trigger": trigger,
+            "ts": int(now),
+            "cli_only": bool(cli_only),
+        }
+        if not cli_only and want_email:
+            state["last_observed_desktop_email"] = want_email
+        state.pop("pending_switch", None)
+        save_state(state)
+
+        if notify and sys.platform == "darwin":
+            notify_macos(
+                "Antigravity 账号已切换",
+                "%s -> %s (%s)" % (from_email or "?", want_email, trigger),
+            )
+
+        prefix = "CLI_SYNC" if cli_only else "DUAL_SYNC"
+        log(
+            "%s %s -> %s (trigger=%s, cli_only=%s, backups=%d, hub_reload=%s)"
+            % (
+                prefix,
+                from_email,
+                want_email,
+                trigger,
+                cli_only,
+                cli_res.get("backups", 0),
+                "yes" if cli_res.get("hub_reload") else "no",
+            )
         )
-
-    prefix = "CLI_SYNC" if cli_only else "DUAL_SYNC"
-    log(
-        "%s %s -> %s (trigger=%s, cli_only=%s, backups=%d, hub_reload=%s)"
-        % (
-            prefix,
-            from_email,
-            want_email,
-            trigger,
-            cli_only,
-            cli_res.get("backups", 0),
-            "yes" if cli_res.get("hub_reload") else "no",
-        )
-    )
-    return True, cli_res
+        return True, cli_res

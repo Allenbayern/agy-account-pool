@@ -10,8 +10,10 @@
 """
 
 import argparse
+import json
 import os
 import shutil
+import subprocess
 import sys
 import time
 
@@ -26,7 +28,7 @@ HOOK_BLOCK = """{begin}
 export AGY_SWAP_SKIP_SYNC="${{AGY_SWAP_SKIP_SYNC:-1}}"
 agy_follow_sync() {{
   if [ "${{AGY_FOLLOW_SKIP:-0}}" = "1" ]; then return 0; fi
-  _follow="$HOME/.local/bin/agy-account-follow"
+  _follow="${{AGY_FOLLOW_BIN:-$HOME/.local/bin/agy-account-follow}}"
   if [ -x "$_follow" ]; then
     "$_follow" --apply --mode "${{AGY_FOLLOW_MODE:-pool}}" --jit >/dev/null 2>&1 || true
   fi
@@ -39,6 +41,62 @@ HUB_CASE_OLD = '*" --hub "*)'
 HUB_CASE_NEW = '*" --hub "*|*" remote-control serve "*)'
 
 
+def _check_work_lease_gate():
+    """Fail-closed check against active/draining/quarantined/unknown work_lease before wrapper mutation."""
+    wl_path = os.path.expanduser(
+        os.environ.get("AGY_WORK_LEASE_PATH")
+        or os.environ.get("WORK_LEASE_PATH")
+        or "~/.gemini/antigravity-cli/cache/work_lease.json"
+    )
+    follow_bin = os.path.expanduser(
+        os.environ.get("AGY_FOLLOW_BIN")
+        or "~/.local/bin/agy-account-follow"
+    )
+    if not (follow_bin and os.path.isfile(follow_bin) and os.access(follow_bin, os.X_OK)):
+        follow_bin = shutil.which("agy-account-follow") or ""
+
+    if follow_bin:
+        try:
+            res = subprocess.run(
+                [follow_bin, "lease", "status", "--readonly", "--json"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            raw = (res.stdout or "").strip()
+            payload = json.loads(raw.splitlines()[-1]) if raw else None
+            if not isinstance(payload, dict):
+                return False, "UNKNOWN", f"invalid_cli_output_rc_{res.returncode}"
+            state = str(payload.get("state") or "UNKNOWN").upper()
+            wl = payload.get("work_lease")
+            if (
+                not payload.get("ok")
+                or wl is not None
+                or state in ("ACTIVE", "DRAINING", "QUARANTINED", "UNKNOWN")
+                or state not in ("NONE", "IDLE")
+            ):
+                return False, state, f"work_lease_blocked:{state}"
+            return True, state, "ok"
+        except Exception as exc:
+            return False, "UNKNOWN", f"probe_error:{exc}"
+
+    if os.path.exists(wl_path):
+        try:
+            with open(wl_path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if not isinstance(data, dict) or data.get("unmanaged_drift_alert"):
+                return False, "QUARANTINED", "work_lease_blocked:QUARANTINED"
+            wl = data.get("work_lease")
+            if isinstance(wl, dict):
+                st = str(wl.get("state") or "UNKNOWN").upper()
+                return False, st, f"work_lease_blocked:{st}"
+            return True, "NONE", "ok_file"
+        except Exception:
+            return False, "QUARANTINED", "work_lease_blocked:CORRUPT"
+    return True, "NONE", "ok_absent"
+
+
 def _target_wrappers():
     targets = []
     seen = set()
@@ -47,7 +105,7 @@ def _target_wrappers():
             rp = os.path.realpath(p)
             if rp not in seen:
                 seen.add(rp)
-                targets.append(p)
+                targets.append(rp)
     return targets
 
 
@@ -174,7 +232,14 @@ def install_one(path, quiet=False):
     return 0
 
 
-def install(quiet=False):
+def install(quiet=False, as_json=False):
+    gate_ok, lease_state, gate_reason = _check_work_lease_gate()
+    if not gate_ok:
+        if as_json:
+            print(json.dumps({"ok": False, "rc": 5, "action": "install", "lease_state": lease_state, "reason": gate_reason}, ensure_ascii=False))
+        else:
+            print("ERROR 拒绝安装钩子：work_lease 状态=%s (%s)" % (lease_state, gate_reason), file=sys.stderr)
+        return 5
     targets = _target_wrappers()
     if not targets:
         print("ERROR 包装器不存在: %s" % WRAPPER, file=sys.stderr)
@@ -184,6 +249,8 @@ def install(quiet=False):
         r = install_one(path, quiet=quiet)
         if r != 0:
             rc = r
+    if as_json:
+        print(json.dumps({"ok": rc == 0, "rc": rc, "action": "install", "lease_state": lease_state, "targets": targets}, ensure_ascii=False))
     return rc
 
 
@@ -200,13 +267,22 @@ def revert_one(path):
     return 0
 
 
-def revert():
+def revert(as_json=False):
+    gate_ok, lease_state, gate_reason = _check_work_lease_gate()
+    if not gate_ok:
+        if as_json:
+            print(json.dumps({"ok": False, "rc": 5, "action": "revert", "lease_state": lease_state, "reason": gate_reason}, ensure_ascii=False))
+        else:
+            print("ERROR 拒绝撤销钩子：work_lease 状态=%s (%s)" % (lease_state, gate_reason), file=sys.stderr)
+        return 5
     targets = _target_wrappers()
     if not targets:
         print("ERROR 包装器不存在: %s" % WRAPPER, file=sys.stderr)
         return 4
     for path in targets:
         revert_one(path)
+    if as_json:
+        print(json.dumps({"ok": True, "rc": 0, "action": "revert", "lease_state": lease_state, "targets": targets}, ensure_ascii=False))
     return 0
 
 
@@ -216,27 +292,51 @@ def main():
     g.add_argument("--status", action="store_true")
     g.add_argument("--install", action="store_true")
     ap.add_argument("--quiet", action="store_true", help="静默模式（launchd 守护用，仅在有动作时说话）")
+    ap.add_argument("--json", action="store_true", help="输出结构化 JSON")
     g.add_argument("--revert", action="store_true")
     args = ap.parse_args()
 
     targets = _target_wrappers()
     if not targets:
-        print("ERROR 包装器不存在: %s" % WRAPPER, file=sys.stderr)
+        if args.json:
+            print(json.dumps({"ok": False, "rc": 4, "reason": "wrapper_missing"}, ensure_ascii=False))
+        else:
+            print("ERROR 包装器不存在: %s" % WRAPPER, file=sys.stderr)
         return 4
     if args.status:
+        gate_ok, lease_state, gate_reason = _check_work_lease_gate()
         all_ok = True
+        items = []
         for path in targets:
             text = read(path)
             hooked = has_hook(text)
             current = is_hook_current(text)
+            supp_ok = ("AGY_FOLLOW_SKIP" in text) and ("AGY_SWAP_SKIP_SYNC" in text)
             all_ok = all_ok and hooked and current
-            print("包装器      : %s" % path)
-            print("钩子状态    : %s" % ("已打钩 (最新) ✅" if (hooked and current) else ("已打钩 (旧版需升级) ⚠️" if hooked else "未打钩 ❌")))
-            print("agy-swap 标记: %s" % ("有（归 agy-swap 管理）" if "Managed by agy-swap" in text else "无"))
+            items.append({
+                "path": path,
+                "hooked": hooked,
+                "current": current,
+                "suppression_guards": supp_ok,
+                "managed_by_agy_swap": "Managed by agy-swap" in text,
+            })
+            if not args.json:
+                print("包装器      : %s" % path)
+                print("钩子状态    : %s" % ("已打钩 (最新) ✅" if (hooked and current) else ("已打钩 (旧版需升级) ⚠️" if hooked else "未打钩 ❌")))
+                print("agy-swap 标记: %s" % ("有（归 agy-swap 管理）" if "Managed by agy-swap" in text else "无"))
+        if args.json:
+            print(json.dumps({
+                "ok": all_ok,
+                "rc": 0 if all_ok else 2,
+                "work_lease_gate_ok": gate_ok,
+                "lease_state": lease_state,
+                "gate_reason": gate_reason,
+                "targets": items,
+            }, ensure_ascii=False))
         return 0 if all_ok else 2
     if args.install:
-        return install(quiet=args.quiet)
-    return revert()
+        return install(quiet=args.quiet, as_json=args.json)
+    return revert(as_json=args.json)
 
 
 if __name__ == "__main__":

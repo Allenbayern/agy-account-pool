@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Staircase switch decision engine (20%->10%->5%->0%), desktop busy guard, JIT sync, and manual actions."""
 
+import contextlib
 import copy
 import json
 import sys
@@ -84,6 +85,7 @@ from .switcher import (
     sync_cursor,
     trigger_acp_reload_async,
 )
+from .work_lease import gate_switch_locked
 
 
 def _log_pool_exhausted(state, group, active_email, note, now, dry_run):
@@ -99,165 +101,104 @@ def _log_pool_exhausted(state, group, active_email, note, now, dry_run):
 
 
 
+def _merge_probed_entitlements(target_state, snap_state, probed_emails):
+    if not probed_emails or not isinstance(target_state, dict):
+        return False
+    snap_accts = ((snap_state or {}).get("entitlement_gate") or {}).get("accounts") or {}
+    if not isinstance(snap_accts, dict):
+        return False
+    eg = target_state.setdefault("entitlement_gate", {})
+    if not isinstance(eg, dict):
+        eg = {}
+        target_state["entitlement_gate"] = eg
+    eg_accts = eg.setdefault("accounts", {})
+    if not isinstance(eg_accts, dict):
+        eg_accts = {}
+        eg["accounts"] = eg_accts
+    merged = False
+    for em in probed_emails:
+        if em in snap_accts:
+            eg_accts[em] = copy.deepcopy(snap_accts[em])
+            merged = True
+    return merged
+
+
+def _merge_disk_state_diff(work_state, pre_disk, fresh_disk):
+    """Apply concurrent disk mutations (pre_disk -> fresh_disk) onto work_state."""
+    if not isinstance(work_state, dict) or not isinstance(fresh_disk, dict):
+        return False
+    pre = pre_disk if isinstance(pre_disk, dict) else {}
+    changed = False
+    for k in list(pre.keys()):
+        if k not in fresh_disk and k in work_state:
+            work_state.pop(k, None)
+            changed = True
+    for k, fval in fresh_disk.items():
+        pval = pre.get(k)
+        if fval == pval:
+            continue
+        if isinstance(fval, dict) and isinstance(pval, dict) and isinstance(work_state.get(k), dict):
+            wsub = work_state[k]
+            for sk in list(pval.keys()):
+                if sk not in fval and sk in wsub:
+                    wsub.pop(sk, None)
+                    changed = True
+            for sk, sfval in fval.items():
+                if sfval != pval.get(sk):
+                    wsub[sk] = copy.deepcopy(sfval)
+                    changed = True
+        else:
+            work_state[k] = copy.deepcopy(fval)
+            changed = True
+    return changed
+
+
 def run_jit(args):
     trigger_reload = False
+    cli_only = bool(getattr(args, "cli_only", False))
+    probe_acct = None
+    snap_state = None
+    jit_cli_email = None
+    now = time.time()
+
     with acquire_lock(nonblocking=True) as acquired:
         if not acquired:
             return 0
-        cli_only = bool(getattr(args, "cli_only", False))
         cli_email, _ = cli_identity()
+        jit_cli_email = cli_email
+        gate = gate_switch_locked("jit:cli_only" if cli_only else "jit:sync", trigger_reason="jit")
+        if not gate.get("allowed"):
+            return 0
         if cli_only:
-            now = time.time()
             state = load_state()
             cb_status = get_circuit_breaker_status(state, now=now)
             if cb_status["l2_frozen"]:
                 return 0
             by_email = {(a.get("email") or "").lower(): a for a in list_accounts()}
             gate_enabled = is_dual_model_gate_enabled()
-            jit_stairs = parse_stair_thresholds(getattr(args, "stair_thresholds", None), group=args.group)
-            jit_burn_s = int(getattr(args, "burn_through_seconds", STAIR_BURN_THROUGH_SECONDS))
-            jit_stair_enabled = bool(jit_stairs)
-            jit_threshold = jit_stairs[0] if jit_stair_enabled else args.threshold
-            healed = reconcile_cooldowns(state, by_email, args.group, jit_threshold, now=now, stairs=jit_stairs)
-            cds = state.get("account_cooldowns") or {}
-            stage_resets = reconcile_gemini_stages(state, by_email, jit_stairs, now=now) if jit_stair_enabled else []
-            if healed:
-                log("COOLDOWN_RECONCILE %s" % ", ".join("%s:%s" % (em, act) for em, act in healed))
-            if stage_resets:
-                log("STAIR_STAGE_RESET %s" % ", ".join("%s:%s" % (em, act) for em, act in stage_resets))
-            if healed or stage_resets:
-                save_state(state)
             cur_acct = by_email.get((cli_email or "").lower())
             if gate_enabled and cur_acct is not None:
                 need_p, why_p = should_probe_account(state, cur_acct, now=now)
                 if why_p in ("new_account", "account_id_changed", "token_reimported", "recovered_from_external_disable", "reimported_file_changed"):
-                    if sync_pool_entitlements(state, [cur_acct], now=now, only_emails=[cli_email]).get("changed"):
-                        save_state(state)
-            cur_gate_invalid, cur_gate_reason = is_active_account_confirmed_invalid(state, cur_acct)
-            cur_score = quota_score(cur_acct, now=now, group=args.group, threshold=jit_threshold) if cur_acct else _empty_score()
-            cur_eff = cur_score.get("effective_frac")
-            cur_models_min = cur_score.get("models_min_frac")
-            if jit_stair_enabled:
-                cur_floor = float(
-                    get_account_stage_info(
-                        state,
-                        cli_email,
-                        cur_score,
-                        jit_stairs,
-                        burn_through_seconds=jit_burn_s,
-                    )["floor"]
+                    probe_acct = copy.deepcopy(cur_acct)
+                    snap_state = copy.deepcopy(state)
+            if probe_acct is None:
+                jit_stairs = parse_stair_thresholds(getattr(args, "stair_thresholds", None), group=args.group)
+                jit_burn_s = int(getattr(args, "burn_through_seconds", STAIR_BURN_THROUGH_SECONDS))
+                jit_stair_enabled = bool(jit_stairs)
+                jit_threshold = jit_stairs[0] if jit_stair_enabled else args.threshold
+                healed = reconcile_cooldowns(state, by_email, args.group, jit_threshold, now=now, stairs=jit_stairs)
+                cds = state.get("account_cooldowns") or {}
+                stage_resets = reconcile_gemini_stages(state, by_email, jit_stairs, now=now) if jit_stair_enabled else []
+                if healed:
+                    log("COOLDOWN_RECONCILE %s" % ", ".join("%s:%s" % (em, act) for em, act in healed))
+                if stage_resets:
+                    log("STAIR_STAGE_RESET %s" % ", ".join("%s:%s" % (em, act) for em, act in stage_resets))
+                if healed or stage_resets:
+                    save_state(state)
+                trigger_reload = _run_jit_cli_decision_locked(
+                    args, state, by_email, cds, cli_email, cur_acct, jit_stairs, jit_stair_enabled, jit_threshold, jit_burn_s, now
                 )
-            else:
-                cur_floor = float(args.threshold)
-            cur_below = bool(cur_score["known"] and cur_eff is not None and cur_eff <= cur_floor)
-            cur_unusable = (
-                (cur_acct is None)
-                or (not usable(cur_acct))
-                or (bool(cli_email) and not is_account_allowed(cli_email))
-                or cur_gate_invalid
-            )
-            cur_zero_depleted = bool(
-                cur_score["known"]
-                and (
-                    (cur_eff is not None and cur_eff <= 0.0)
-                    or (cur_models_min is not None and cur_models_min <= 0.0)
-                )
-            )
-            pin_info = state.get("manual_pin")
-            pin_active = False
-            if isinstance(pin_info, dict) and cli_email and (pin_info.get("email") or "").strip().lower() == cli_email.strip().lower():
-                if cur_gate_invalid:
-                    state.pop("manual_pin", None)
-                    log("MANUAL_PIN_CLEARED email=%s reason=dual_model_entitlement_invalid (%s)" % (cli_email, cur_gate_reason))
-                    save_state(state)
-                elif _is_pin_expired(pin_info, now):
-                    state.pop("manual_pin", None)
-                    log("MANUAL_PIN_EXPIRED email=%s" % cli_email)
-                    save_state(state)
-                elif _is_claude_realtime_exhausted(cur_acct, now):
-                    state.pop("manual_pin", None)
-                    log("MANUAL_PIN_CLEARED email=%s reason=claude_quota_exhausted" % cli_email)
-                    save_state(state)
-                else:
-                    pin_active = True
-            healthy = bool(
-                cli_email
-                and is_account_allowed(cli_email)
-                and cur_acct is not None
-                and usable(cur_acct)
-                and (not cur_gate_invalid)
-                and (pin_active or (quarantine_left(cds, cli_email, now, group=args.group) <= 0 and not cur_below))
-            )
-            if not healthy:
-                if cb_status["l1_open"] and not (cur_unusable or cur_zero_depleted):
-                    return 0
-                if jit_stair_enabled:
-                    picked, picked_score, _, _, _ = pick_healthy_stair(
-                        jit_stairs,
-                        exclude_email=cli_email,
-                        now=now,
-                        group=args.group,
-                        cooldowns=cds,
-                        require_upgrade=False,
-                        state=state,
-                    )
-                else:
-                    picked, picked_score, _ = pick_healthy(
-                        args.threshold,
-                        exclude_email=cli_email,
-                        now=now,
-                        group=args.group,
-                        cooldowns=cds,
-                        allow_fallback=False,
-                        state=state,
-                    )
-                if picked is None and cur_gate_invalid:
-                    emit_gate_no_candidate_alert(
-                        state,
-                        cli_email,
-                        cur_gate_reason,
-                        now=now,
-                        no_notify=bool(getattr(args, "no_notify", False)),
-                    )
-                    save_state(state)
-                if picked is not None:
-                    ok, res = _safe_sync_cli_only(
-                        picked,
-                        cli_email,
-                        no_reload=args.no_reload,
-                        sync_cursor_flag=True,
-                        force=False,
-                    )
-                    if ok:
-                        state["last_switch_ts"] = int(now)
-                        state["last_switch"] = {
-                            "from": cli_email,
-                            "to": picked.get("email"),
-                            "trigger": "jit_cli",
-                            "ts": int(now),
-                            "cli_only": True,
-                        }
-                        if jit_stair_enabled:
-                            if cli_email and cur_below and (not cur_unusable):
-                                advance_gemini_stage(
-                                    state,
-                                    cli_email,
-                                    cur_score,
-                                    jit_stairs,
-                                    now=now,
-                                )
-                            align_gemini_stage_on_enter(state, picked.get("email"), picked_score, jit_stairs, now=now)
-                        record_auto_switch(
-                            state,
-                            now=now,
-                            no_notify=bool(getattr(args, "no_notify", False)),
-                        )
-                        save_state(state)
-                        trigger_reload = True
-                        log(
-                            "JIT_CLI_SYNC %s -> %s (hub_reload=%s)"
-                            % (cli_email, picked.get("email"), "yes" if res.get("hub_reload") else "no")
-                        )
         else:
             desktop_acct, _, _ = tools_active_account("classic")
             if desktop_acct is None:
@@ -277,9 +218,267 @@ def run_jit(args):
                         "JIT_SYNC %s -> %s (hub_reload=%s)"
                         % (cli_email, want_email, "yes" if res.get("hub_reload") else "no")
                     )
+
+    if probe_acct is not None and snap_state is not None:
+        sync_res = sync_pool_entitlements(snap_state, [probe_acct], now=now, only_emails=[jit_cli_email])
+        probed_emails = set((sync_res.get("reasons") or {}).keys())
+        with acquire_lock(nonblocking=True) as acquired2:
+            if not acquired2:
+                return 0
+            cli_email, _ = cli_identity()
+            gate2 = gate_switch_locked("jit:cli_only", trigger_reason="jit")
+            if not gate2.get("allowed"):
+                return 0
+            now2 = time.time()
+            state = load_state()
+            if sync_res.get("changed") and _merge_probed_entitlements(state, snap_state, probed_emails):
+                save_state(state)
+            cb_status = get_circuit_breaker_status(state, now=now2)
+            if cb_status["l2_frozen"]:
+                return 0
+            by_email = {(a.get("email") or "").lower(): a for a in list_accounts()}
+            cur_acct = by_email.get((cli_email or "").lower())
+            jit_stairs = parse_stair_thresholds(getattr(args, "stair_thresholds", None), group=args.group)
+            jit_burn_s = int(getattr(args, "burn_through_seconds", STAIR_BURN_THROUGH_SECONDS))
+            jit_stair_enabled = bool(jit_stairs)
+            jit_threshold = jit_stairs[0] if jit_stair_enabled else args.threshold
+            healed = reconcile_cooldowns(state, by_email, args.group, jit_threshold, now=now2, stairs=jit_stairs)
+            cds = state.get("account_cooldowns") or {}
+            stage_resets = reconcile_gemini_stages(state, by_email, jit_stairs, now=now2) if jit_stair_enabled else []
+            if healed:
+                log("COOLDOWN_RECONCILE %s" % ", ".join("%s:%s" % (em, act) for em, act in healed))
+            if stage_resets:
+                log("STAIR_STAGE_RESET %s" % ", ".join("%s:%s" % (em, act) for em, act in stage_resets))
+            if healed or stage_resets:
+                save_state(state)
+            trigger_reload = _run_jit_cli_decision_locked(
+                args, state, by_email, cds, cli_email, cur_acct, jit_stairs, jit_stair_enabled, jit_threshold, jit_burn_s, now2
+            )
+
     if trigger_reload:
         trigger_acp_reload_async()
     return 0
+
+
+def _run_jit_cli_decision_locked(
+    args, state, by_email, cds, cli_email, cur_acct, jit_stairs, jit_stair_enabled, jit_threshold, jit_burn_s, now
+):
+    trigger_reload = False
+    cb_status = get_circuit_breaker_status(state, now=now)
+    cur_gate_invalid, cur_gate_reason = is_active_account_confirmed_invalid(state, cur_acct)
+    cur_score = quota_score(cur_acct, now=now, group=args.group, threshold=jit_threshold) if cur_acct else _empty_score()
+    cur_eff = cur_score.get("effective_frac")
+    cur_models_min = cur_score.get("models_min_frac")
+    if jit_stair_enabled:
+        cur_floor = float(
+            get_account_stage_info(
+                state,
+                cli_email,
+                cur_score,
+                jit_stairs,
+                burn_through_seconds=jit_burn_s,
+            )["floor"]
+        )
+    else:
+        cur_floor = float(args.threshold)
+    cur_below = bool(cur_score["known"] and cur_eff is not None and cur_eff <= cur_floor)
+    cur_unusable = (
+        (cur_acct is None)
+        or (not usable(cur_acct))
+        or (bool(cli_email) and not is_account_allowed(cli_email))
+        or cur_gate_invalid
+    )
+    cur_zero_depleted = bool(
+        cur_score["known"]
+        and (
+            (cur_eff is not None and cur_eff <= 0.0)
+            or (cur_models_min is not None and cur_models_min <= 0.0)
+        )
+    )
+    pin_info = state.get("manual_pin")
+    pin_active = False
+    if isinstance(pin_info, dict) and cli_email and (pin_info.get("email") or "").strip().lower() == cli_email.strip().lower():
+        if cur_gate_invalid:
+            state.pop("manual_pin", None)
+            log("MANUAL_PIN_CLEARED email=%s reason=dual_model_entitlement_invalid (%s)" % (cli_email, cur_gate_reason))
+            save_state(state)
+        elif _is_pin_expired(pin_info, now):
+            state.pop("manual_pin", None)
+            log("MANUAL_PIN_EXPIRED email=%s" % cli_email)
+            save_state(state)
+        elif _is_claude_realtime_exhausted(cur_acct, now):
+            state.pop("manual_pin", None)
+            log("MANUAL_PIN_CLEARED email=%s reason=claude_quota_exhausted" % cli_email)
+            save_state(state)
+        else:
+            pin_active = True
+    healthy = bool(
+        cli_email
+        and is_account_allowed(cli_email)
+        and cur_acct is not None
+        and usable(cur_acct)
+        and (not cur_gate_invalid)
+        and (pin_active or (quarantine_left(cds, cli_email, now, group=args.group) <= 0 and not cur_below))
+    )
+    if not healthy:
+        if cb_status["l1_open"] and not (cur_unusable or cur_zero_depleted):
+            return False
+        if jit_stair_enabled:
+            picked, picked_score, _, _, _ = pick_healthy_stair(
+                jit_stairs,
+                exclude_email=cli_email,
+                now=now,
+                group=args.group,
+                cooldowns=cds,
+                require_upgrade=False,
+                state=state,
+            )
+        else:
+            picked, picked_score, _ = pick_healthy(
+                args.threshold,
+                exclude_email=cli_email,
+                now=now,
+                group=args.group,
+                cooldowns=cds,
+                allow_fallback=False,
+                state=state,
+            )
+        if picked is None and cur_gate_invalid:
+            emit_gate_no_candidate_alert(
+                state,
+                cli_email,
+                cur_gate_reason,
+                now=now,
+                no_notify=bool(getattr(args, "no_notify", False)),
+            )
+            save_state(state)
+        if picked is not None:
+            ok, res = _safe_sync_cli_only(
+                picked,
+                cli_email,
+                no_reload=args.no_reload,
+                sync_cursor_flag=True,
+                force=False,
+            )
+            if ok:
+                state["last_switch_ts"] = int(now)
+                state["last_switch"] = {
+                    "from": cli_email,
+                    "to": picked.get("email"),
+                    "trigger": "jit_cli",
+                    "ts": int(now),
+                    "cli_only": True,
+                }
+                if jit_stair_enabled:
+                    if cli_email and cur_below and (not cur_unusable):
+                        advance_gemini_stage(
+                            state,
+                            cli_email,
+                            cur_score,
+                            jit_stairs,
+                            now=now,
+                        )
+                    align_gemini_stage_on_enter(state, picked.get("email"), picked_score, jit_stairs, now=now)
+                record_auto_switch(
+                    state,
+                    now=now,
+                    no_notify=bool(getattr(args, "no_notify", False)),
+                )
+                save_state(state)
+                trigger_reload = True
+                log(
+                    "JIT_CLI_SYNC %s -> %s (hub_reload=%s)"
+                    % (cli_email, picked.get("email"), "yes" if res.get("hub_reload") else "no")
+                )
+    return trigger_reload
+
+
+def _work_lease_hold_status(
+    args,
+    work_state,
+    cli_only,
+    stairs,
+    stair_enabled,
+    score_threshold,
+    burn_through_s,
+    now,
+    gate,
+):
+    cli_email, cli_src = cli_identity()
+    pool = list_accounts()
+    by_email = {(a.get("email") or "").lower(): a for a in pool}
+    if cli_only:
+        desktop_email = None
+        active_acct = by_email.get((cli_email or "").lower())
+        active_email = cli_email
+        in_sync = bool(cli_email)
+    else:
+        desktop_acct, _, desktop_meta = tools_active_account(args.source or "classic")
+        desktop_email = desktop_acct.get("email") if desktop_acct else desktop_meta.get("raw_email")
+        active_acct = desktop_acct or by_email.get((desktop_email or "").lower())
+        active_email = desktop_email
+        in_sync = bool(
+            desktop_email
+            and cli_email
+            and desktop_email.strip().lower() == cli_email.strip().lower()
+        )
+    cds = work_state.get("account_cooldowns") or {}
+    active_score = quota_score(active_acct, now=now, group=args.group, threshold=score_threshold) if active_acct else _empty_score()
+    _, _, full_table = pick_healthy(score_threshold, exclude_email=None, now=now, group=args.group, cooldowns=cds)
+    score_summary = {
+        "weekly_5h": None if active_score["weekly_5h"] is None else round(active_score["weekly_5h"], 4),
+        "models_min_frac": None if active_score["models_min_frac"] is None else round(active_score["models_min_frac"], 4),
+        "effective_frac": None if active_score["effective_frac"] is None else round(active_score["effective_frac"], 4),
+        "zero_models": active_score.get("zero_models") or [],
+        "stale": active_score["stale"],
+    }
+    gemini_stages = copy.deepcopy(work_state.get("gemini_stages") or {}) if stair_enabled else {}
+    return {
+        "ok": True,
+        "mode": args.mode,
+        "cli_only": cli_only,
+        "decision": "work_lease_hold",
+        "action": "none",
+        "desktop_account": desktop_email,
+        "desktop_reason": None,
+        "desktop_reason_code": "cli_only" if cli_only else None,
+        "cli_account": cli_email,
+        "cli_source": cli_src,
+        "cli_reason": None,
+        "active_account": active_email,
+        "target_account": active_email,
+        "in_sync": in_sync,
+        "threshold": args.threshold,
+        "urgent_threshold": args.urgent_threshold,
+        "quota_group": args.group,
+        "stair_enabled": stair_enabled,
+        "stair_thresholds": [round(float(x), 4) for x in stairs] if stair_enabled else None,
+        "pool_tier": None,
+        "pool_tier_floor": None,
+        "active_stage": None,
+        "gemini_stages": gemini_stages if stair_enabled else None,
+        "manual_pin": _format_manual_pin_status(work_state.get("manual_pin"), now=now),
+        "circuit_breaker": get_circuit_breaker_status(work_state, now=now),
+        "acp_reload_requested": False,
+        "work_lease": gate,
+        "active_quota": score_summary,
+        "desktop_quota": score_summary,
+        "cooldowns": cds,
+        "pending_switch": work_state.get("pending_switch"),
+        "pool": describe_table(
+            full_table,
+            desktop_email,
+            cli_email,
+            cooldowns=cds,
+            now=now,
+            threshold=score_threshold,
+            group=args.group,
+            stairs=stairs if stair_enabled else None,
+            gemini_stages=gemini_stages if stair_enabled else None,
+            burn_through_seconds=burn_through_s,
+        ),
+        "note": "work_lease 租约生效中 (%s)，禁止自动切号或改写凭据" % gate.get("reason"),
+    }
 
 
 def evaluate_pool_once(
@@ -299,491 +498,599 @@ def evaluate_pool_once(
     stair_enabled = bool(stairs)
     score_threshold = stairs[0] if stair_enabled else args.threshold
 
-    cli_email, cli_src = cli_identity()
-    work_state = copy.deepcopy(state) if dry_run else state
-    pool = list_accounts()
-    by_email = {(a.get("email") or "").lower(): a for a in pool}
     gate_enabled = is_dual_model_gate_enabled()
-    ent_sync = (
-        sync_pool_entitlements(work_state, pool, now=now)
-        if (gate_enabled and not dry_run)
-        else {"changed": False}
-    )
-    healed = reconcile_cooldowns(
-        work_state,
-        by_email,
-        args.group,
-        score_threshold,
-        now=now,
-        stairs=stairs if stair_enabled else None,
-    )
-    cds = work_state.get("account_cooldowns") or {}
-    if healed and not dry_run:
-        log("COOLDOWN_RECONCILE %s" % ", ".join("%s:%s" % (em, act) for em, act in healed))
-    stage_resets = reconcile_gemini_stages(work_state, by_email, stairs, now=now) if stair_enabled else []
-    if stage_resets and not dry_run:
-        log("STAIR_STAGE_RESET %s" % ", ".join("%s:%s" % (em, act) for em, act in stage_resets))
+    ent_sync = {"changed": False}
+    snap_state = None
+    pre_disk_state = None
+    probed_emails = set()
 
-    if cli_only:
-        desktop_acct, desktop_reason, desktop_meta = None, "", {"reason_code": "cli_only"}
-        desktop_email = None
-        schema_drift = False
-        raw_acct = by_email.get((cli_email or "").lower())
-        if cli_email and not is_account_allowed(cli_email):
-            active_acct = None
-            active_reason = "Account %s is excluded or not allowed by policy" % cli_email
-            active_reason_code = "whitelist_blocked"
-        elif raw_acct is None:
-            active_acct = None
-            active_reason = (
-                ("CLI 当前账号 %s 不在账号池中" % cli_email)
-                if cli_email
-                else "未检测到当前 CLI 账号"
-            )
-            active_reason_code = "cli_not_in_pool"
-        elif not usable(raw_acct):
-            active_acct = None
-            active_reason = "当前 CLI 账号 %s 不可用" % cli_email
-            active_reason_code = "account_disabled"
+    if not dry_run and gate_enabled:
+        with acquire_lock(nonblocking=False):
+            gate = gate_switch_locked("daemon:evaluate_pool_once", trigger_reason="daemon")
+            if not gate.get("allowed"):
+                return _work_lease_hold_status(
+                    args,
+                    state,
+                    cli_only,
+                    stairs,
+                    stair_enabled,
+                    score_threshold,
+                    burn_through_s,
+                    now,
+                    gate,
+                )
+            pre_disk_state = load_state()
+            snap_state = copy.deepcopy(state)
+            pool = list_accounts()
+
+        if snap_state is not None:
+            ent_sync = sync_pool_entitlements(snap_state, pool, now=now)
+            probed_emails = set((ent_sync.get("reasons") or {}).keys())
+
+    with contextlib.ExitStack() as lock_stack:
+        if not dry_run:
+            lock_stack.enter_context(acquire_lock(nonblocking=False))
+            gate2 = gate_switch_locked("daemon:evaluate_pool_once", trigger_reason="daemon")
+            if not gate2.get("allowed"):
+                return _work_lease_hold_status(
+                    args,
+                    state,
+                    cli_only,
+                    stairs,
+                    stair_enabled,
+                    score_threshold,
+                    burn_through_s,
+                    now,
+                    gate2,
+                )
+
+        cli_email, cli_src = cli_identity()
+        work_state = copy.deepcopy(state) if dry_run else state
+        if not dry_run:
+            if pre_disk_state is not None:
+                fresh_disk_state = load_state()
+                _merge_disk_state_diff(work_state, pre_disk_state, fresh_disk_state)
+            if ent_sync.get("changed") and probed_emails:
+                _merge_probed_entitlements(work_state, snap_state, probed_emails)
+        pool = list_accounts()
+        by_email = {(a.get("email") or "").lower(): a for a in pool}
+        healed = reconcile_cooldowns(
+            work_state,
+            by_email,
+            args.group,
+            score_threshold,
+            now=now,
+            stairs=stairs if stair_enabled else None,
+        )
+        cds = work_state.get("account_cooldowns") or {}
+        if healed and not dry_run:
+            log("COOLDOWN_RECONCILE %s" % ", ".join("%s:%s" % (em, act) for em, act in healed))
+        stage_resets = reconcile_gemini_stages(work_state, by_email, stairs, now=now) if stair_enabled else []
+        if stage_resets and not dry_run:
+            log("STAIR_STAGE_RESET %s" % ", ".join("%s:%s" % (em, act) for em, act in stage_resets))
+
+        if cli_only:
+            desktop_acct, desktop_reason, desktop_meta = None, "", {"reason_code": "cli_only"}
+            desktop_email = None
+            schema_drift = False
+            raw_acct = by_email.get((cli_email or "").lower())
+            if cli_email and not is_account_allowed(cli_email):
+                active_acct = None
+                active_reason = "Account %s is excluded or not allowed by policy" % cli_email
+                active_reason_code = "whitelist_blocked"
+            elif raw_acct is None:
+                active_acct = None
+                active_reason = (
+                    ("CLI 当前账号 %s 不在账号池中" % cli_email)
+                    if cli_email
+                    else "未检测到当前 CLI 账号"
+                )
+                active_reason_code = "cli_not_in_pool"
+            elif not usable(raw_acct):
+                active_acct = None
+                active_reason = "当前 CLI 账号 %s 不可用" % cli_email
+                active_reason_code = "account_disabled"
+            else:
+                active_acct = raw_acct
+                active_reason = ""
+                active_reason_code = "ok"
+            active_email = cli_email
+            score_acct = raw_acct
         else:
-            active_acct = raw_acct
-            active_reason = ""
-            active_reason_code = "ok"
-        active_email = cli_email
-        score_acct = raw_acct
-    else:
-        source = args.source or "classic"
-        desktop_acct, desktop_reason, desktop_meta = tools_active_account(source)
-        desktop_email = desktop_acct.get("email") if desktop_acct else desktop_meta.get("raw_email")
-        schema_drift = (desktop_meta.get("reason_code") == "missing_field") and bool(pool)
-        active_acct = desktop_acct
-        active_email = desktop_email
-        active_reason = desktop_reason
-        active_reason_code = desktop_meta.get("reason_code")
-        score_acct = desktop_acct or by_email.get((desktop_email or "").lower())
+            source = args.source or "classic"
+            desktop_acct, desktop_reason, desktop_meta = tools_active_account(source)
+            desktop_email = desktop_acct.get("email") if desktop_acct else desktop_meta.get("raw_email")
+            schema_drift = (desktop_meta.get("reason_code") == "missing_field") and bool(pool)
+            active_acct = desktop_acct
+            active_email = desktop_email
+            active_reason = desktop_reason
+            active_reason_code = desktop_meta.get("reason_code")
+            score_acct = desktop_acct or by_email.get((desktop_email or "").lower())
 
-    if pre_hits is not None:
-        error_hits = list(pre_hits)
-        fatal_hits = list(pre_fatal_hits or [])
-    else:
-        error_hits, fatal_hits = scan_logs_for_events(
-            work_state,
-            now=now,
-            init_to_eof=init_log_eof,
-            cli_only=cli_only,
-            extra_logs=extra_logs,
-        )
+        if pre_hits is not None:
+            error_hits = list(pre_hits)
+            fatal_hits = list(pre_fatal_hits or [])
+        else:
+            error_hits, fatal_hits = scan_logs_for_events(
+                work_state,
+                now=now,
+                init_to_eof=init_log_eof,
+                cli_only=cli_only,
+                extra_logs=extra_logs,
+            )
 
-    acp_reload_requested = False
-    state_dirty = bool(ent_sync.get("changed"))
-    a_gate_invalid, a_gate_reason = is_active_account_confirmed_invalid(work_state, active_acct)
-    if a_gate_invalid and not active_reason:
-        active_reason = "当前账号缺失 Hydrogen+Neon 双模型权限 (%s)" % a_gate_reason
-        active_reason_code = "dual_model_gate_invalid"
-    if fatal_hits and not dry_run:
-        record_fatal_risk_hits(
-            work_state,
-            fatal_hits,
-            active_email=active_email,
-            now=now,
-            no_notify=bool(getattr(args, "no_notify", False)),
-        )
-        state_dirty = True
+        acp_reload_requested = False
+        state_dirty = bool(ent_sync.get("changed"))
+        a_gate_invalid, a_gate_reason = is_active_account_confirmed_invalid(work_state, active_acct)
+        if a_gate_invalid and not active_reason:
+            active_reason = "当前账号缺失 Hydrogen+Neon 双模型权限 (%s)" % a_gate_reason
+            active_reason_code = "dual_model_gate_invalid"
+        if fatal_hits and not dry_run:
+            record_fatal_risk_hits(
+                work_state,
+                fatal_hits,
+                active_email=active_email,
+                now=now,
+                no_notify=bool(getattr(args, "no_notify", False)),
+            )
+            state_dirty = True
 
-    cb_status = get_circuit_breaker_status(work_state, now=now)
+        cb_status = get_circuit_breaker_status(work_state, now=now)
 
-    # Strict 3-state attribution for acp-server-*.log 429 hits:
-    # 1) log_email == active_email -> actionable (isolate + switch + mark PID IMMEDIATE)
-    # 2) log_email != active_email -> stale old session (refresh old cooldown + mark PID IMMEDIATE, NO switch)
-    # 3) log_email is None -> unattributed (NO isolate, NO switch)
-    actionable_hits = []
-    stale_acp_hits = []
-    unattributed_acp_hits = []
-    active_low_check = (active_email or "").strip().lower()
-    for h in error_hits:
-        if h.get("source") == "acp":
-            log_em = (h.get("log_email") or "").strip().lower()
-            if not log_em:
-                unattributed_acp_hits.append(h)
-            elif active_low_check and log_em != active_low_check:
-                stale_acp_hits.append(h)
-            elif active_low_check and log_em == active_low_check:
+        # Strict 3-state attribution for acp-server-*.log 429 hits:
+        # 1) log_email == active_email -> actionable (isolate + switch + mark PID IMMEDIATE)
+        # 2) log_email != active_email -> stale old session (refresh old cooldown + mark PID IMMEDIATE, NO switch)
+        # 3) log_email is None -> unattributed (NO isolate, NO switch)
+        actionable_hits = []
+        stale_acp_hits = []
+        unattributed_acp_hits = []
+        active_low_check = (active_email or "").strip().lower()
+        for h in error_hits:
+            if h.get("source") == "acp":
+                log_em = (h.get("log_email") or "").strip().lower()
+                if not log_em:
+                    unattributed_acp_hits.append(h)
+                elif active_low_check and log_em != active_low_check:
+                    stale_acp_hits.append(h)
+                elif active_low_check and log_em == active_low_check:
+                    actionable_hits.append(h)
+                else:
+                    unattributed_acp_hits.append(h)
+            else:
                 actionable_hits.append(h)
-            else:
-                unattributed_acp_hits.append(h)
-        else:
-            actionable_hits.append(h)
 
-    if stale_acp_hits:
-        norm_target_pre = normalize_group(args.group)
-        for sh in stale_acp_hits:
-            old_em = (sh.get("log_email") or "").strip().lower()
-            old_acct = by_email.get(old_em)
-            old_score = (
-                quota_score(old_acct, now=now, group=args.group, threshold=score_threshold)
-                if old_acct
-                else _empty_score()
-            )
-            inf_g, _ = infer_429_group(
-                old_acct,
-                args.group,
-                sh.get("reset_secs"),
-                now,
-                threshold=score_threshold,
-                line_summary=sh.get("line_summary") or "",
-            )
-            inf_sc = (
-                old_score
-                if inf_g == norm_target_pre
-                else (quota_score(old_acct, now=now, group=inf_g, threshold=score_threshold) if old_acct else _empty_score())
-            )
-            q_s = _quarantine_secs_from_score(inf_sc, now, hit_reset_secs=sh.get("reset_secs"))
-            if not dry_run:
-                set_account_cooldown(
-                    work_state,
-                    old_em,
-                    now + q_s,
-                    "quota_error_429_stale_acp",
-                    now=now,
-                    group=inf_g,
+        if stale_acp_hits:
+            norm_target_pre = normalize_group(args.group)
+            for sh in stale_acp_hits:
+                old_em = (sh.get("log_email") or "").strip().lower()
+                old_acct = by_email.get(old_em)
+                old_score = (
+                    quota_score(old_acct, now=now, group=args.group, threshold=score_threshold)
+                    if old_acct
+                    else _empty_score()
                 )
-                if sh.get("acp_pid"):
-                    mark_acp_immediate_pid(
+                inf_g, _ = infer_429_group(
+                    old_acct,
+                    args.group,
+                    sh.get("reset_secs"),
+                    now,
+                    threshold=score_threshold,
+                    line_summary=sh.get("line_summary") or "",
+                )
+                inf_sc = (
+                    old_score
+                    if inf_g == norm_target_pre
+                    else (quota_score(old_acct, now=now, group=inf_g, threshold=score_threshold) if old_acct else _empty_score())
+                )
+                q_s = _quarantine_secs_from_score(inf_sc, now, hit_reset_secs=sh.get("reset_secs"))
+                if not dry_run:
+                    set_account_cooldown(
                         work_state,
-                        sh.get("acp_pid"),
-                        reason="stale_acp_429",
-                        acct_email=old_em,
+                        old_em,
+                        now + q_s,
+                        "quota_error_429_stale_acp",
                         now=now,
+                        group=inf_g,
                     )
-                    acp_reload_requested = True
-                log(
-                    "STALE_ACP_429_ISOLATED old=%s active=%s pid=%s group=%s q=%ds"
-                    % (old_em, active_email or "?", sh.get("acp_pid"), inf_g, q_s)
-                )
-                state_dirty = True
-
-    if unattributed_acp_hits and not dry_run:
-        log(
-            "ACP_429_IGNORED_NO_IDENTITY count=%d active=%s"
-            % (len(unattributed_acp_hits), active_email or "?")
-        )
-
-    error_hits = actionable_hits
-
-    active_score = quota_score(score_acct, now=now, group=args.group, threshold=score_threshold) if score_acct else _empty_score()
-    if stair_enabled:
-        active_stage = get_account_stage_info(
-            work_state,
-            active_email,
-            active_score,
-            stairs,
-            burn_through_seconds=burn_through_s,
-        )
-        _, _, full_table, pool_tier_floor, _ = pick_healthy_stair(
-            stairs,
-            exclude_email=None,
-            now=now,
-            group=args.group,
-            cooldowns=cds,
-            state=work_state,
-        )
-    else:
-        active_stage = None
-        pool_tier_floor = None
-        _p, _ps, full_table = pick_healthy(
-            args.threshold,
-            exclude_email=None,
-            now=now,
-            group=args.group,
-            cooldowns=cds,
-            state=work_state,
-        )
-
-    decision = "pool_keep"
-    target_acct = active_acct
-    note = ""
-    action = "none"
-    sync_cursor_flag = bool(args.sync_cursor or args.mode == "pool")
-    last_ts = work_state.get("last_switch_ts") or 0
-    last_sw = work_state.get("last_switch") or {}
-    in_sync_cli = (
-        bool(cli_email)
-        and bool(desktop_email)
-        and cli_email.strip().lower() == desktop_email.strip().lower()
-    )
-    saved_in_eval = False
-    gui_switch_handled = False
-    pin_hold_handled = False
-    pin_unlocked_now = False
-
-    if (not cli_only) and desktop_acct is not None and desktop_email and (not schema_drift):
-        prev_observed = (work_state.get("last_observed_desktop_email") or "").strip()
-        cur_desktop = desktop_email.strip()
-        if not prev_observed:
-            work_state["last_observed_desktop_email"] = cur_desktop
-            state_dirty = True
-        elif cur_desktop.lower() != prev_observed.lower() and not dry_run:
-            pin_ttl = _resolve_pin_ttl(args)
-            work_state["last_observed_desktop_email"] = cur_desktop
-            work_state["manual_pin"] = {
-                "email": cur_desktop,
-                "pinned_at": int(now),
-                "expires_at": int(now) + pin_ttl,
-                "ttl_seconds": pin_ttl,
-                "source": "gui",
-            }
-            work_state.pop("pending_switch", None)
-            log("MANUAL_PIN_SET email=%s source=gui ttl=%ds (from=%s)" % (cur_desktop, pin_ttl, prev_observed))
-            ok_cli, res_cli = _safe_sync_cli_only(
-                desktop_acct,
-                cli_email,
-                no_reload=args.no_reload,
-                sync_cursor_flag=sync_cursor_flag,
-                force=True,
-            )
-            advance_log_cursors_to_eof(work_state, cli_only=cli_only, extra_logs=extra_logs)
-            if ok_cli:
-                decision = "sync_cli_to_desktop"
-                action = "cli_synced"
-                target_acct = desktop_acct
-                note = "检测到 GUI 手动切号至 %s，已强制同步 CLI/Hub 并锁定 Manual Pin (%ds)" % (cur_desktop, pin_ttl)
-                log(
-                    "CLI_SYNC_TO_DESKTOP %s -> %s (hub_reload=%s, manual_pin=yes)"
-                    % (cli_email, cur_desktop, "yes" if res_cli.get("hub_reload") else "no")
-                )
-            else:
-                decision = "switch_failed"
-                action = "error"
-                note = res_cli.get("error") or "GUI 手动切号后 CLI 凭据同步失败"
-            save_state(work_state)
-            saved_in_eval = True
-            gui_switch_handled = True
-
-    if (not gui_switch_handled) and isinstance(work_state.get("manual_pin"), dict):
-        pin_info = work_state["manual_pin"]
-        pin_email = (pin_info.get("email") or "").strip().lower()
-        active_low = (active_email or "").strip().lower()
-        if (
-            (not pin_email)
-            or (active_low and active_low != pin_email)
-            or ((not schema_drift) and (active_acct is None or not usable(active_acct) or a_gate_invalid))
-        ):
-            work_state.pop("manual_pin", None)
-            state_dirty = True
-            if not dry_run and pin_email:
-                log(
-                    "MANUAL_PIN_CLEARED email=%s reason=%s"
-                    % (pin_email, ("dual_model_entitlement_invalid" if a_gate_invalid else "account_mismatch_or_unusable"))
-                )
-        elif active_low == pin_email:
-            if _is_pin_expired(pin_info, now):
-                work_state.pop("manual_pin", None)
-                state_dirty = True
-                pin_unlocked_now = True
-                if not dry_run:
-                    log("MANUAL_PIN_EXPIRED email=%s" % active_email)
-            elif _is_claude_realtime_exhausted(score_acct, now):
-                work_state.pop("manual_pin", None)
-                state_dirty = True
-                pin_unlocked_now = True
-                if not dry_run:
-                    log("MANUAL_PIN_CLEARED email=%s reason=claude_quota_exhausted" % active_email)
-            else:
-                claude_unlock_q = None
-                for h in error_hits:
-                    h_aff = (
-                        cli_email
-                        if cli_only
-                        else (desktop_email if h.get("source") == "desktop" else (cli_email or desktop_email))
-                    )
-                    h_acct = by_email.get((h_aff or "").lower())
-                    h_score = (
-                        quota_score(h_acct, now=now, group=args.group, threshold=score_threshold)
-                        if h_acct
-                        else _empty_score()
-                    )
-                    is_claude, q_secs = _hit_is_claude_for_pin(
-                        work_state,
-                        h,
-                        h_acct,
-                        h_aff,
-                        h_score,
-                        args,
-                        now,
-                        stair_enabled,
-                        pool_tier_floor,
-                        score_threshold,
-                        stairs,
-                        burn_through_s,
-                        pin_email,
-                        pin_info.get("pinned_at"),
-                    )
-                    if is_claude:
-                        claude_unlock_q = q_secs
-                        break
-                if claude_unlock_q is not None:
-                    if not dry_run:
-                        set_account_cooldown(
+                    if sh.get("acp_pid"):
+                        mark_acp_immediate_pid(
                             work_state,
-                            active_email,
-                            now + claude_unlock_q,
-                            "quota_error_429",
+                            sh.get("acp_pid"),
+                            reason="stale_acp_429",
+                            acct_email=old_em,
                             now=now,
-                            group="claude",
                         )
-                        log("MANUAL_PIN_CLEARED email=%s reason=claude_429" % active_email)
+                        acp_reload_requested = True
+                    log(
+                        "STALE_ACP_429_ISOLATED old=%s active=%s pid=%s group=%s q=%ds"
+                        % (old_em, active_email or "?", sh.get("acp_pid"), inf_g, q_s)
+                    )
+                    state_dirty = True
+
+        if unattributed_acp_hits and not dry_run:
+            log(
+                "ACP_429_IGNORED_NO_IDENTITY count=%d active=%s"
+                % (len(unattributed_acp_hits), active_email or "?")
+            )
+
+        error_hits = actionable_hits
+
+        active_score = quota_score(score_acct, now=now, group=args.group, threshold=score_threshold) if score_acct else _empty_score()
+        if stair_enabled:
+            active_stage = get_account_stage_info(
+                work_state,
+                active_email,
+                active_score,
+                stairs,
+                burn_through_seconds=burn_through_s,
+            )
+            _, _, full_table, pool_tier_floor, _ = pick_healthy_stair(
+                stairs,
+                exclude_email=None,
+                now=now,
+                group=args.group,
+                cooldowns=cds,
+                state=work_state,
+            )
+        else:
+            active_stage = None
+            pool_tier_floor = None
+            _p, _ps, full_table = pick_healthy(
+                args.threshold,
+                exclude_email=None,
+                now=now,
+                group=args.group,
+                cooldowns=cds,
+                state=work_state,
+            )
+
+        decision = "pool_keep"
+        target_acct = active_acct
+        note = ""
+        action = "none"
+        sync_cursor_flag = bool(args.sync_cursor or args.mode == "pool")
+        last_ts = work_state.get("last_switch_ts") or 0
+        last_sw = work_state.get("last_switch") or {}
+        in_sync_cli = (
+            bool(cli_email)
+            and bool(desktop_email)
+            and cli_email.strip().lower() == desktop_email.strip().lower()
+        )
+        saved_in_eval = False
+        gui_switch_handled = False
+        pin_hold_handled = False
+        pin_unlocked_now = False
+
+        if (not cli_only) and desktop_acct is not None and desktop_email and (not schema_drift):
+            prev_observed = (work_state.get("last_observed_desktop_email") or "").strip()
+            cur_desktop = desktop_email.strip()
+            if not prev_observed:
+                work_state["last_observed_desktop_email"] = cur_desktop
+                state_dirty = True
+            elif cur_desktop.lower() != prev_observed.lower() and not dry_run:
+                pin_ttl = _resolve_pin_ttl(args)
+                work_state["last_observed_desktop_email"] = cur_desktop
+                work_state["manual_pin"] = {
+                    "email": cur_desktop,
+                    "pinned_at": int(now),
+                    "expires_at": int(now) + pin_ttl,
+                    "ttl_seconds": pin_ttl,
+                    "source": "gui",
+                }
+                work_state.pop("pending_switch", None)
+                log("MANUAL_PIN_SET email=%s source=gui ttl=%ds (from=%s)" % (cur_desktop, pin_ttl, prev_observed))
+                ok_cli, res_cli = _safe_sync_cli_only(
+                    desktop_acct,
+                    cli_email,
+                    no_reload=args.no_reload,
+                    sync_cursor_flag=sync_cursor_flag,
+                    force=True,
+                )
+                advance_log_cursors_to_eof(work_state, cli_only=cli_only, extra_logs=extra_logs)
+                if ok_cli:
+                    decision = "sync_cli_to_desktop"
+                    action = "cli_synced"
+                    target_acct = desktop_acct
+                    note = "检测到 GUI 手动切号至 %s，已强制同步 CLI/Hub 并锁定 Manual Pin (%ds)" % (cur_desktop, pin_ttl)
+                    log(
+                        "CLI_SYNC_TO_DESKTOP %s -> %s (hub_reload=%s, manual_pin=yes)"
+                        % (cli_email, cur_desktop, "yes" if res_cli.get("hub_reload") else "no")
+                    )
+                else:
+                    decision = "switch_failed"
+                    action = "error"
+                    note = res_cli.get("error") or "GUI 手动切号后 CLI 凭据同步失败"
+                save_state(work_state)
+                saved_in_eval = True
+                gui_switch_handled = True
+
+        if (not gui_switch_handled) and isinstance(work_state.get("manual_pin"), dict):
+            pin_info = work_state["manual_pin"]
+            pin_email = (pin_info.get("email") or "").strip().lower()
+            active_low = (active_email or "").strip().lower()
+            if (
+                (not pin_email)
+                or (active_low and active_low != pin_email)
+                or ((not schema_drift) and (active_acct is None or not usable(active_acct) or a_gate_invalid))
+            ):
+                work_state.pop("manual_pin", None)
+                state_dirty = True
+                if not dry_run and pin_email:
+                    log(
+                        "MANUAL_PIN_CLEARED email=%s reason=%s"
+                        % (pin_email, ("dual_model_entitlement_invalid" if a_gate_invalid else "account_mismatch_or_unusable"))
+                    )
+            elif active_low == pin_email:
+                if _is_pin_expired(pin_info, now):
                     work_state.pop("manual_pin", None)
                     state_dirty = True
                     pin_unlocked_now = True
-                    error_hits = []
+                    if not dry_run:
+                        log("MANUAL_PIN_EXPIRED email=%s" % active_email)
+                elif _is_claude_realtime_exhausted(score_acct, now):
+                    work_state.pop("manual_pin", None)
+                    state_dirty = True
+                    pin_unlocked_now = True
+                    if not dry_run:
+                        log("MANUAL_PIN_CLEARED email=%s reason=claude_quota_exhausted" % active_email)
                 else:
-                    pin_hold_handled = True
-                    if (not cli_only) and desktop_acct is not None and not in_sync_cli:
-                        decision = "sync_cli_to_desktop"
-                        target_acct = desktop_acct
-                        note = "Manual Pin 锁定中 (%s)，对齐 CLI 凭据" % active_email
+                    claude_unlock_q = None
+                    for h in error_hits:
+                        h_aff = (
+                            cli_email
+                            if cli_only
+                            else (desktop_email if h.get("source") == "desktop" else (cli_email or desktop_email))
+                        )
+                        h_acct = by_email.get((h_aff or "").lower())
+                        h_score = (
+                            quota_score(h_acct, now=now, group=args.group, threshold=score_threshold)
+                            if h_acct
+                            else _empty_score()
+                        )
+                        is_claude, q_secs = _hit_is_claude_for_pin(
+                            work_state,
+                            h,
+                            h_acct,
+                            h_aff,
+                            h_score,
+                            args,
+                            now,
+                            stair_enabled,
+                            pool_tier_floor,
+                            score_threshold,
+                            stairs,
+                            burn_through_s,
+                            pin_email,
+                            pin_info.get("pinned_at"),
+                        )
+                        if is_claude:
+                            claude_unlock_q = q_secs
+                            break
+                    if claude_unlock_q is not None:
                         if not dry_run:
-                            work_state.pop("pending_switch", None)
-                            ok_cli, res_cli = _safe_sync_cli_only(
-                                desktop_acct,
-                                cli_email,
-                                no_reload=args.no_reload,
-                                sync_cursor_flag=sync_cursor_flag,
-                                force=args.force,
+                            set_account_cooldown(
+                                work_state,
+                                active_email,
+                                now + claude_unlock_q,
+                                "quota_error_429",
+                                now=now,
+                                group="claude",
                             )
-                            if ok_cli:
-                                action = "cli_synced"
-                                log("CLI_SYNC_TO_DESKTOP %s -> %s (manual_pin=yes)" % (cli_email, desktop_email))
-                            else:
-                                decision = "switch_failed"
-                                action = "error"
-                                note = res_cli.get("error") or "CLI 凭据同步失败"
-                            save_state(work_state)
-                            saved_in_eval = True
+                            log("MANUAL_PIN_CLEARED email=%s reason=claude_429" % active_email)
+                        work_state.pop("manual_pin", None)
+                        state_dirty = True
+                        pin_unlocked_now = True
+                        error_hits = []
                     else:
-                        decision = "manual_pin_hold"
-                        target_acct = active_acct
-                        mp_st = _format_manual_pin_status(work_state.get("manual_pin"), now=now)
-                        note = "Manual Pin 锁定中 (%s, 剩余 %ds)" % (active_email, mp_st["remaining_seconds"])
-                        if not dry_run:
-                            work_state.pop("pending_switch", None)
-                            if args.force and active_acct is not None:
+                        pin_hold_handled = True
+                        if (not cli_only) and desktop_acct is not None and not in_sync_cli:
+                            decision = "sync_cli_to_desktop"
+                            target_acct = desktop_acct
+                            note = "Manual Pin 锁定中 (%s)，对齐 CLI 凭据" % active_email
+                            if not dry_run:
+                                work_state.pop("pending_switch", None)
                                 ok_cli, res_cli = _safe_sync_cli_only(
-                                    active_acct,
+                                    desktop_acct,
                                     cli_email,
                                     no_reload=args.no_reload,
                                     sync_cursor_flag=sync_cursor_flag,
-                                    force=True,
+                                    force=args.force,
                                 )
                                 if ok_cli:
-                                    action = "forced"
+                                    action = "cli_synced"
+                                    log("CLI_SYNC_TO_DESKTOP %s -> %s (manual_pin=yes)" % (cli_email, desktop_email))
                                 else:
                                     decision = "switch_failed"
                                     action = "error"
-                                    note = res_cli.get("error") or "CLI 强制同步失败"
-                            elif cli_only and sync_cursor_flag and active_acct is not None:
-                                sync_cursor(active_acct)
-                            save_state(work_state)
-                            saved_in_eval = True
+                                    note = res_cli.get("error") or "CLI 凭据同步失败"
+                                save_state(work_state)
+                                saved_in_eval = True
+                        else:
+                            decision = "manual_pin_hold"
+                            target_acct = active_acct
+                            mp_st = _format_manual_pin_status(work_state.get("manual_pin"), now=now)
+                            note = "Manual Pin 锁定中 (%s, 剩余 %ds)" % (active_email, mp_st["remaining_seconds"])
+                            if not dry_run:
+                                work_state.pop("pending_switch", None)
+                                if args.force and active_acct is not None:
+                                    ok_cli, res_cli = _safe_sync_cli_only(
+                                        active_acct,
+                                        cli_email,
+                                        no_reload=args.no_reload,
+                                        sync_cursor_flag=sync_cursor_flag,
+                                        force=True,
+                                    )
+                                    if ok_cli:
+                                        action = "forced"
+                                    else:
+                                        decision = "switch_failed"
+                                        action = "error"
+                                        note = res_cli.get("error") or "CLI 强制同步失败"
+                                elif cli_only and sync_cursor_flag and active_acct is not None:
+                                    sync_cursor(active_acct)
+                                save_state(work_state)
+                                saved_in_eval = True
 
-    if gui_switch_handled or pin_hold_handled:
-        pass
-    elif cb_status["l2_frozen"]:
-        decision = "risk_freeze_hold"
-        target_acct = active_acct
-        note = "L2 风控冻结中 (%s, 剩余 %ds)，暂停全部自动切号" % (
-            cb_status.get("l2_reason") or "risk",
-            cb_status["l2_remaining_seconds"],
-        )
-        if not dry_run:
-            work_state.pop("pending_switch", None)
-            save_state(work_state)
-            saved_in_eval = True
-    elif error_hits and (not cb_status["l1_open"]):
-        if cli_only:
-            hit = error_hits[-1]
-            affected = cli_email
-        else:
-            desktop_hits = [h for h in error_hits if h.get("source") == "desktop"]
-            hit = desktop_hits[-1] if desktop_hits else error_hits[-1]
-            affected = desktop_email if hit.get("source") == "desktop" else (cli_email or desktop_email)
-        aff_acct = by_email.get((affected or "").lower())
-        aff_score = quota_score(aff_acct, now=now, group=args.group, threshold=score_threshold) if aff_acct else _empty_score()
-
-        same_as_from, delayed_from_prev_reset, desktop_reload_grace = _classify_delayed_prev_hit(
-            work_state, hit, affected, aff_score, now, stair_enabled, pool_tier_floor, score_threshold
-        )
-
-        if same_as_from or delayed_from_prev_reset or desktop_reload_grace:
-            decision = "error_cooldown"
-            if delayed_from_prev_reset or desktop_reload_grace:
-                note = "切号后旧账号延迟 429 日志，忽略重复隔离新账号"
-            else:
-                note = "刚切换过的旧账号缓冲日志，忽略重复切换"
+        if gui_switch_handled or pin_hold_handled:
+            pass
+        elif cb_status["l2_frozen"]:
+            decision = "risk_freeze_hold"
+            target_acct = active_acct
+            note = "L2 风控冻结中 (%s, 剩余 %ds)，暂停全部自动切号" % (
+                cb_status.get("l2_reason") or "risk",
+                cb_status["l2_remaining_seconds"],
+            )
             if not dry_run:
+                work_state.pop("pending_switch", None)
                 save_state(work_state)
                 saved_in_eval = True
-        else:
-            norm_target = normalize_group(args.group)
-            if stair_enabled:
-                aff_stage = get_account_stage_info(
-                    work_state,
-                    affected,
-                    aff_score,
-                    stairs,
-                    burn_through_seconds=burn_through_s,
-                )
-                infer_threshold = float(aff_stage["floor"])
+        elif error_hits and (not cb_status["l1_open"]):
+            if cli_only:
+                hit = error_hits[-1]
+                affected = cli_email
             else:
-                infer_threshold = float(score_threshold)
-            inferred_group, _match_reason = infer_429_group(
-                aff_acct,
-                args.group,
-                hit.get("reset_secs"),
-                now,
-                threshold=infer_threshold,
-                line_summary=hit.get("line_summary") or "",
-            )
-            inferred_score = (
-                aff_score
-                if inferred_group == norm_target
-                else (quota_score(aff_acct, now=now, group=inferred_group, threshold=score_threshold) if aff_acct else _empty_score())
-            )
-            q_secs = _quarantine_secs_from_score(inferred_score, now, hit_reset_secs=hit.get("reset_secs"))
-            if not dry_run and affected:
-                set_account_cooldown(
-                    work_state,
-                    affected,
-                    now + q_secs,
-                    "quota_error_429",
-                    now=now,
-                    group=inferred_group,
-                )
+                desktop_hits = [h for h in error_hits if h.get("source") == "desktop"]
+                hit = desktop_hits[-1] if desktop_hits else error_hits[-1]
+                affected = desktop_email if hit.get("source") == "desktop" else (cli_email or desktop_email)
+            aff_acct = by_email.get((affected or "").lower())
+            aff_score = quota_score(aff_acct, now=now, group=args.group, threshold=score_threshold) if aff_acct else _empty_score()
 
-            if inferred_group != norm_target:
-                if inferred_group == "claude":
-                    decision = "cross_group_429_isolated"
-                    note = "检测到 claude 组 429（已仅隔离 claude 组，策略禁止因 Claude 额度自动切号，请改用备用复核模型）"
-                    if not dry_run:
-                        log(
-                            "CROSS_GROUP_429_ISOLATED active=%s inferred_group=%s target_group=%s policy=no_claude_auto_switch"
-                            % (affected or "?", inferred_group, norm_target)
-                        )
-                        save_state(work_state)
+            same_as_from, delayed_from_prev_reset, desktop_reload_grace = _classify_delayed_prev_hit(
+                work_state, hit, affected, aff_score, now, stair_enabled, pool_tier_floor, score_threshold
+            )
+
+            if same_as_from or delayed_from_prev_reset or desktop_reload_grace:
+                decision = "error_cooldown"
+                if delayed_from_prev_reset or desktop_reload_grace:
+                    note = "切号后旧账号延迟 429 日志，忽略重复隔离新账号"
                 else:
-                    picked, _ps2, _tbl2, warn = pick_rotate_candidate(
-                        args.threshold,
-                        exclude_email=affected,
+                    note = "刚切换过的旧账号缓冲日志，忽略重复切换"
+                if not dry_run:
+                    save_state(work_state)
+                    saved_in_eval = True
+            else:
+                norm_target = normalize_group(args.group)
+                if stair_enabled:
+                    aff_stage = get_account_stage_info(
+                        work_state,
+                        affected,
+                        aff_score,
+                        stairs,
+                        burn_through_seconds=burn_through_s,
+                    )
+                    infer_threshold = float(aff_stage["floor"])
+                else:
+                    infer_threshold = float(score_threshold)
+                inferred_group, _match_reason = infer_429_group(
+                    aff_acct,
+                    args.group,
+                    hit.get("reset_secs"),
+                    now,
+                    threshold=infer_threshold,
+                    line_summary=hit.get("line_summary") or "",
+                )
+                inferred_score = (
+                    aff_score
+                    if inferred_group == norm_target
+                    else (quota_score(aff_acct, now=now, group=inferred_group, threshold=score_threshold) if aff_acct else _empty_score())
+                )
+                q_secs = _quarantine_secs_from_score(inferred_score, now, hit_reset_secs=hit.get("reset_secs"))
+                if not dry_run and affected:
+                    set_account_cooldown(
+                        work_state,
+                        affected,
+                        now + q_secs,
+                        "quota_error_429",
                         now=now,
                         group=inferred_group,
-                        cooldowns=cds,
-                        gemini_guard=True,
-                        state=work_state,
                     )
-                    if picked is not None and warn is None:
+
+                if inferred_group != norm_target:
+                    if inferred_group == "claude":
+                        decision = "cross_group_429_isolated"
+                        note = "检测到 claude 组 429（已仅隔离 claude 组，策略禁止因 Claude 额度自动切号，请改用备用复核模型）"
+                        if not dry_run:
+                            log(
+                                "CROSS_GROUP_429_ISOLATED active=%s inferred_group=%s target_group=%s policy=no_claude_auto_switch"
+                                % (affected or "?", inferred_group, norm_target)
+                            )
+                            save_state(work_state)
+                    else:
+                        picked, _ps2, _tbl2, warn = pick_rotate_candidate(
+                            args.threshold,
+                            exclude_email=affected,
+                            now=now,
+                            group=inferred_group,
+                            cooldowns=cds,
+                            gemini_guard=True,
+                            state=work_state,
+                        )
+                        if picked is not None and warn is None:
+                            target_acct = picked
+                            decision = "quota_error_429_switch"
+                            note = hit.get("line_summary") or ("检测到 %s 组 429，切换至双组健康账号" % inferred_group)
+                            if not dry_run:
+                                ok, _res = switch_desktop_and_cli(
+                                    picked,
+                                    work_state,
+                                    "quota_error_429",
+                                    active_email,
+                                    now=now,
+                                    cli_only=cli_only,
+                                    no_reload=args.no_reload,
+                                    sync_cursor_flag=sync_cursor_flag,
+                                    notify=not args.no_notify,
+                                    force=args.force,
+                                    extra_logs=extra_logs,
+                                )
+                                action = "switched" if ok else "error"
+                                if not ok:
+                                    decision = "switch_failed"
+                                    save_state(work_state)
+                                else:
+                                    if hit.get("source") == "acp" and hit.get("acp_pid"):
+                                        mark_acp_immediate_pid(work_state, hit.get("acp_pid"), reason="active_acp_429", acct_email=affected, now=now)
+                                    record_auto_switch(work_state, now=now, no_notify=bool(getattr(args, "no_notify", False)))
+                                    acp_reload_requested = True
+                                    save_state(work_state)
+                        else:
+                            decision = "cross_group_429_isolated"
+                            note = "检测到 %s 组 429（已仅隔离 %s 组），%s 组仍健康暂不切号" % (
+                                inferred_group,
+                                inferred_group,
+                                norm_target,
+                            )
+                            if not dry_run:
+                                log(
+                                    "CROSS_GROUP_429_ISOLATED active=%s inferred_group=%s target_group=%s"
+                                    % (affected or "?", inferred_group, norm_target)
+                                )
+                                save_state(work_state)
+                else:
+                    if stair_enabled:
+                        picked, picked_score, _, _, _ = pick_healthy_stair(
+                            stairs,
+                            exclude_email=affected,
+                            now=now,
+                            group=args.group,
+                            cooldowns=cds,
+                            require_upgrade=False,
+                            state=work_state,
+                        )
+                    else:
+                        picked, picked_score, _ = pick_healthy(
+                            args.threshold,
+                            exclude_email=affected,
+                            now=now,
+                            group=args.group,
+                            cooldowns=cds,
+                            allow_fallback=False,
+                            state=work_state,
+                        )
+                    if picked is not None:
                         target_acct = picked
                         decision = "quota_error_429_switch"
-                        note = hit.get("line_summary") or ("检测到 %s 组 429，切换至双组健康账号" % inferred_group)
+                        note = hit.get("line_summary") or "检测到 429 额度错误"
                         if not dry_run:
                             ok, _res = switch_desktop_and_cli(
                                 picked,
@@ -805,422 +1112,360 @@ def evaluate_pool_once(
                             else:
                                 if hit.get("source") == "acp" and hit.get("acp_pid"):
                                     mark_acp_immediate_pid(work_state, hit.get("acp_pid"), reason="active_acp_429", acct_email=affected, now=now)
+                                if stair_enabled:
+                                    align_gemini_stage_on_enter(work_state, picked.get("email"), picked_score, stairs, now=now)
                                 record_auto_switch(work_state, now=now, no_notify=bool(getattr(args, "no_notify", False)))
                                 acp_reload_requested = True
                                 save_state(work_state)
                     else:
-                        decision = "cross_group_429_isolated"
-                        note = "检测到 %s 组 429（已仅隔离 %s 组），%s 组仍健康暂不切号" % (
-                            inferred_group,
-                            inferred_group,
-                            norm_target,
-                        )
-                        if not dry_run:
-                            log(
-                                "CROSS_GROUP_429_ISOLATED active=%s inferred_group=%s target_group=%s"
-                                % (affected or "?", inferred_group, norm_target)
-                            )
-                            save_state(work_state)
-            else:
-                if stair_enabled:
-                    picked, picked_score, _, _, _ = pick_healthy_stair(
-                        stairs,
-                        exclude_email=affected,
-                        now=now,
-                        group=args.group,
-                        cooldowns=cds,
-                        require_upgrade=False,
-                        state=work_state,
-                    )
-                else:
-                    picked, picked_score, _ = pick_healthy(
-                        args.threshold,
-                        exclude_email=affected,
-                        now=now,
-                        group=args.group,
-                        cooldowns=cds,
-                        allow_fallback=False,
-                        state=work_state,
-                    )
-                if picked is not None:
-                    target_acct = picked
-                    decision = "quota_error_429_switch"
-                    note = hit.get("line_summary") or "检测到 429 额度错误"
-                    if not dry_run:
-                        ok, _res = switch_desktop_and_cli(
-                            picked,
-                            work_state,
-                            "quota_error_429",
-                            active_email,
-                            now=now,
-                            cli_only=cli_only,
-                            no_reload=args.no_reload,
-                            sync_cursor_flag=sync_cursor_flag,
-                            notify=not args.no_notify,
-                            force=args.force,
-                            extra_logs=extra_logs,
-                        )
-                        action = "switched" if ok else "error"
-                        if not ok:
-                            decision = "switch_failed"
-                            save_state(work_state)
-                        else:
-                            if hit.get("source") == "acp" and hit.get("acp_pid"):
-                                mark_acp_immediate_pid(work_state, hit.get("acp_pid"), reason="active_acp_429", acct_email=affected, now=now)
-                            if stair_enabled:
-                                align_gemini_stage_on_enter(work_state, picked.get("email"), picked_score, stairs, now=now)
-                            record_auto_switch(work_state, now=now, no_notify=bool(getattr(args, "no_notify", False)))
-                            acp_reload_requested = True
-                            save_state(work_state)
-                else:
-                    decision = "pool_exhausted"
-                    note = "检测到 429 额度错误，但池中无其他未隔离健康账号"
-                    _log_pool_exhausted(work_state, args.group, active_email, note, now, dry_run)
-                    if not dry_run:
-                        work_state.pop("pending_switch", None)
-                        save_state(work_state)
-    elif schema_drift:
-        decision = "schema_drift_hold"
-        note = desktop_reason or "accounts.json 结构异常，暂不切换"
-        if (healed or stage_resets) and not dry_run:
-            save_state(work_state)
-    else:
-        a_quarantined = quarantine_left(cds, active_email, now, group=args.group) > 0
-        a_unusable = (active_acct is None) or (not usable(active_acct)) or a_gate_invalid
-        a_eff = active_score.get("effective_frac")
-        a_models_min = active_score.get("models_min_frac")
-        effective_floor = float(active_stage["floor"]) if stair_enabled else float(args.threshold)
-        a_below = bool(active_score["known"] and a_eff is not None and a_eff <= effective_floor)
-        active_tier_floor = None
-        a_stair_upgrade = False
-        if (
-            stair_enabled
-            and (not a_unusable)
-            and (not a_quarantined)
-            and (not a_below)
-            and active_score["known"]
-            and a_eff is not None
-            and a_eff <= float(stairs[0]) + 1e-12
-            and (not (active_stage and active_stage.get("burn_through")))
-            and pool_tier_floor is not None
-        ):
-            active_tier_idx = tier_index_for_eff(a_eff, stairs)
-            active_tier_floor = float(stairs[min(active_tier_idx, len(stairs) - 1)])
-            if float(pool_tier_floor) > active_tier_floor + 1e-12:
-                a_stair_upgrade = True
-
-        if a_unusable or a_quarantined or a_below or a_stair_upgrade:
-            is_zero_depleted = bool(
-                active_score["known"]
-                and (
-                    (a_eff is not None and a_eff <= 0.0)
-                    or (a_models_min is not None and a_models_min <= 0.0)
-                )
-            )
-            if cb_status["l1_open"] and not (a_unusable or is_zero_depleted):
-                decision = "circuit_breaker_l1_hold"
-                target_acct = active_acct
-                note = "L1 熔断生效中 (剩余 %ds)，暂停非 0%% 阶梯切号（仅保留 8045 实测 0%% 兜底）" % (
-                    cb_status["l1_remaining_seconds"],
-                )
-                if not dry_run:
-                    save_state(work_state)
-                    saved_in_eval = True
-            else:
-                _picked_tier_floor = None
-                if stair_enabled:
-                    urgent = a_unusable or a_quarantined or is_zero_depleted
-                    is_stair_step = bool(
-                        (not a_unusable)
-                        and (not a_quarantined)
-                        and (not is_zero_depleted)
-                        and (a_below or a_stair_upgrade)
-                    )
-                    active_band, active_prio_left = _weekly_priority_key(active_score)
-                    picked, picked_score, _, _, _picked_tier_floor = pick_healthy_stair(
-                        stairs,
-                        exclude_email=active_email,
-                        now=now,
-                        group=args.group,
-                        cooldowns=cds,
-                        active_eff=a_eff,
-                        require_upgrade=is_stair_step,
-                        min_delta=STAIR_MIN_DELTA,
-                        active_reset_left_s=active_prio_left if active_band < 2 else 0,
-                        active_priority_band=active_band,
-                        state=work_state,
-                    )
-                    if a_stair_upgrade:
-                        picked_band, picked_prio_left = _weekly_priority_key(picked_score)
-                        slower_reset_upgrade = bool(
-                            a_eff is not None
-                            and a_eff > float(SAFE_TARGET_FLOOR) + 1e-12
-                            and active_band < 2
-                            and (
-                                picked_band > active_band
-                                or (
-                                    picked_band == active_band
-                                    and picked_prio_left > (active_prio_left + 600)
-                                )
-                            )
-                        )
-                        if (
-                            picked is None
-                            or _picked_tier_floor is None
-                            or active_tier_floor is None
-                            or float(_picked_tier_floor) <= active_tier_floor + 1e-12
-                            or slower_reset_upgrade
-                        ):
-                            picked = None
-                else:
-                    urgent = (
-                        a_unusable
-                        or a_quarantined
-                        or bool(
-                            active_score["known"]
-                            and (
-                                (a_eff is not None and a_eff <= args.urgent_threshold)
-                                or (a_models_min is not None and a_models_min <= 0.0)
-                            )
-                        )
-                    )
-                    is_stair_step = False
-                    picked, picked_score, _ = pick_healthy(
-                        args.threshold,
-                        exclude_email=active_email,
-                        now=now,
-                        group=args.group,
-                        cooldowns=cds,
-                        allow_fallback=False,
-                        state=work_state,
-                    )
-                    if (
-                        picked is not None
-                        and (not a_unusable)
-                        and (not a_quarantined)
-                        and picked_score["known"]
-                        and active_score["known"]
-                        and (picked_score.get("effective_frac") or 0.0) <= (a_eff or 0.0)
-                        and (picked_score.get("effective_frac") or 0.0) <= args.threshold
-                    ):
-                        picked = None
-
-                debounce_secs = MIN_SWITCH_INTERVAL_ERROR if is_zero_depleted else MIN_SWITCH_INTERVAL_THRESHOLD
-                if picked is None:
-                    if a_stair_upgrade and not (a_unusable or a_quarantined or a_below):
-                        decision = "pool_keep"
-                        target_acct = active_acct
-                        if not dry_run:
-                            work_state.pop("pending_switch", None)
-                            save_state(work_state)
-                    else:
-                        decision = "dual_model_no_healthy_candidate" if a_gate_invalid else "pool_exhausted"
-                        if a_gate_invalid:
-                            note = active_reason or "当前账号双模型权限失效，且池中无已验证 Hydrogen+Neon 健康候选"
-                            if not dry_run:
-                                emit_gate_no_candidate_alert(
-                                    work_state,
-                                    active_email,
-                                    a_gate_reason,
-                                    now=now,
-                                    no_notify=bool(getattr(args, "no_notify", False)),
-                                )
-                        elif stair_enabled:
-                            note = active_reason or (
-                                "当前账号触发阶梯下限 %.0f%%，但池中无更高档或至少高 %.0f%% 的健康候选"
-                                % (effective_floor * 100, STAIR_MIN_DELTA * 100)
-                            )
-                        else:
-                            note = active_reason or "当前账号额度低于阈值，但池中无更健康账号"
+                        decision = "pool_exhausted"
+                        note = "检测到 429 额度错误，但池中无其他未隔离健康账号"
                         _log_pool_exhausted(work_state, args.group, active_email, note, now, dry_run)
                         if not dry_run:
                             work_state.pop("pending_switch", None)
                             save_state(work_state)
-                elif (
-                    (not a_unusable)
-                    and (not pin_unlocked_now)
-                    and (last_sw.get("trigger") != "manual_switch_to")
-                    and (now - last_ts) < debounce_secs
-                ):
-                    decision = "threshold_cooldown"
-                    note = "触发阈值但处于 %ds 防抖冷却期" % debounce_secs
+        elif schema_drift:
+            decision = "schema_drift_hold"
+            note = desktop_reason or "accounts.json 结构异常，暂不切换"
+            if (healed or stage_resets) and not dry_run:
+                save_state(work_state)
+        else:
+            a_quarantined = quarantine_left(cds, active_email, now, group=args.group) > 0
+            a_unusable = (active_acct is None) or (not usable(active_acct)) or a_gate_invalid
+            a_eff = active_score.get("effective_frac")
+            a_models_min = active_score.get("models_min_frac")
+            effective_floor = float(active_stage["floor"]) if stair_enabled else float(args.threshold)
+            a_below = bool(active_score["known"] and a_eff is not None and a_eff <= effective_floor)
+            active_tier_floor = None
+            a_stair_upgrade = False
+            if (
+                stair_enabled
+                and (not a_unusable)
+                and (not a_quarantined)
+                and (not a_below)
+                and active_score["known"]
+                and a_eff is not None
+                and a_eff <= float(stairs[0]) + 1e-12
+                and (not (active_stage and active_stage.get("burn_through")))
+                and pool_tier_floor is not None
+            ):
+                active_tier_idx = tier_index_for_eff(a_eff, stairs)
+                active_tier_floor = float(stairs[min(active_tier_idx, len(stairs) - 1)])
+                if float(pool_tier_floor) > active_tier_floor + 1e-12:
+                    a_stair_upgrade = True
+
+            if a_unusable or a_quarantined or a_below or a_stair_upgrade:
+                is_zero_depleted = bool(
+                    active_score["known"]
+                    and (
+                        (a_eff is not None and a_eff <= 0.0)
+                        or (a_models_min is not None and a_models_min <= 0.0)
+                    )
+                )
+                if cb_status["l1_open"] and not (a_unusable or is_zero_depleted):
+                    decision = "circuit_breaker_l1_hold"
+                    target_acct = active_acct
+                    note = "L1 熔断生效中 (剩余 %ds)，暂停非 0%% 阶梯切号（仅保留 8045 实测 0%% 兜底）" % (
+                        cb_status["l1_remaining_seconds"],
+                    )
                     if not dry_run:
                         save_state(work_state)
+                        saved_in_eval = True
                 else:
-                    deferred = False
-                    if urgent:
-                        trigger = "threshold_urgent"
-                    elif a_stair_upgrade:
-                        trigger = "stair_upgrade"
-                    else:
-                        trigger = "threshold_cli" if cli_only else "threshold_idle"
-                    if (not urgent) and (not cli_only):
-                        busy, busy_reason = is_desktop_busy(idle_seconds=args.idle_seconds, now=now)
-                        if busy:
-                            pend = work_state.get("pending_switch") or {}
-                            first_ts = int(pend.get("first_seen_ts") or now)
-                            if (now - first_ts) < args.idle_max_wait:
-                                deferred = True
-                                decision = "deferred_busy"
-                                note = "客户端正在生成中(%s)，等待空闲(已等 %ds/%ds)" % (
-                                    busy_reason,
-                                    int(now - first_ts),
-                                    int(args.idle_max_wait),
+                    _picked_tier_floor = None
+                    if stair_enabled:
+                        urgent = a_unusable or a_quarantined or is_zero_depleted
+                        is_stair_step = bool(
+                            (not a_unusable)
+                            and (not a_quarantined)
+                            and (not is_zero_depleted)
+                            and (a_below or a_stair_upgrade)
+                        )
+                        active_band, active_prio_left = _weekly_priority_key(active_score)
+                        picked, picked_score, _, _, _picked_tier_floor = pick_healthy_stair(
+                            stairs,
+                            exclude_email=active_email,
+                            now=now,
+                            group=args.group,
+                            cooldowns=cds,
+                            active_eff=a_eff,
+                            require_upgrade=is_stair_step,
+                            min_delta=STAIR_MIN_DELTA,
+                            active_reset_left_s=active_prio_left if active_band < 2 else 0,
+                            active_priority_band=active_band,
+                            state=work_state,
+                        )
+                        if a_stair_upgrade:
+                            picked_band, picked_prio_left = _weekly_priority_key(picked_score)
+                            slower_reset_upgrade = bool(
+                                a_eff is not None
+                                and a_eff > float(SAFE_TARGET_FLOOR) + 1e-12
+                                and active_band < 2
+                                and (
+                                    picked_band > active_band
+                                    or (
+                                        picked_band == active_band
+                                        and picked_prio_left > (active_prio_left + 600)
+                                    )
                                 )
-                                if not dry_run:
-                                    work_state["pending_switch"] = {
-                                        "first_seen_ts": first_ts,
-                                        "target": picked.get("email"),
-                                        "reason": busy_reason,
-                                    }
-                                    save_state(work_state)
-                            else:
-                                trigger = "threshold_max_wait"
-
-                    if not deferred:
-                        target_acct = picked
-                        decision = trigger
-                        if not dry_run:
-                            prev_cds = copy.deepcopy(work_state.get("account_cooldowns"))
-                            q_s = 0
-                            if active_email:
-                                q_s = STAIR_DEBOUNCE_SECONDS if is_stair_step else _quarantine_secs_from_score(active_score, now)
-                                set_account_cooldown(
-                                    work_state,
-                                    active_email,
-                                    now + q_s,
-                                    trigger,
-                                    now=now,
-                                    group=args.group,
-                                )
-                            ok, _res = switch_desktop_and_cli(
-                                picked,
-                                work_state,
-                                trigger,
-                                active_email,
-                                now=now,
-                                cli_only=cli_only,
-                                no_reload=args.no_reload,
-                                sync_cursor_flag=sync_cursor_flag,
-                                notify=not args.no_notify,
-                                force=args.force,
-                                extra_logs=extra_logs,
                             )
-                            action = "switched" if ok else "error"
-                            if not ok:
-                                if prev_cds is None:
-                                    work_state.pop("account_cooldowns", None)
-                                else:
-                                    work_state["account_cooldowns"] = prev_cds
-                                decision = "switch_failed"
-                                if healed or stage_resets:
-                                    save_state(work_state)
+                            if (
+                                picked is None
+                                or _picked_tier_floor is None
+                                or active_tier_floor is None
+                                or float(_picked_tier_floor) <= active_tier_floor + 1e-12
+                                or slower_reset_upgrade
+                            ):
+                                picked = None
+                    else:
+                        urgent = (
+                            a_unusable
+                            or a_quarantined
+                            or bool(
+                                active_score["known"]
+                                and (
+                                    (a_eff is not None and a_eff <= args.urgent_threshold)
+                                    or (a_models_min is not None and a_models_min <= 0.0)
+                                )
+                            )
+                        )
+                        is_stair_step = False
+                        picked, picked_score, _ = pick_healthy(
+                            args.threshold,
+                            exclude_email=active_email,
+                            now=now,
+                            group=args.group,
+                            cooldowns=cds,
+                            allow_fallback=False,
+                            state=work_state,
+                        )
+                        if (
+                            picked is not None
+                            and (not a_unusable)
+                            and (not a_quarantined)
+                            and picked_score["known"]
+                            and active_score["known"]
+                            and (picked_score.get("effective_frac") or 0.0) <= (a_eff or 0.0)
+                            and (picked_score.get("effective_frac") or 0.0) <= args.threshold
+                        ):
+                            picked = None
+
+                    debounce_secs = MIN_SWITCH_INTERVAL_ERROR if is_zero_depleted else MIN_SWITCH_INTERVAL_THRESHOLD
+                    if picked is None:
+                        if a_stair_upgrade and not (a_unusable or a_quarantined or a_below):
+                            decision = "pool_keep"
+                            target_acct = active_acct
+                            if not dry_run:
+                                work_state.pop("pending_switch", None)
+                                save_state(work_state)
+                        else:
+                            decision = "dual_model_no_healthy_candidate" if a_gate_invalid else "pool_exhausted"
+                            if a_gate_invalid:
+                                note = active_reason or "当前账号双模型权限失效，且池中无已验证 Hydrogen+Neon 健康候选"
+                                if not dry_run:
+                                    emit_gate_no_candidate_alert(
+                                        work_state,
+                                        active_email,
+                                        a_gate_reason,
+                                        now=now,
+                                        no_notify=bool(getattr(args, "no_notify", False)),
+                                    )
+                            elif stair_enabled:
+                                note = active_reason or (
+                                    "当前账号触发阶梯下限 %.0f%%，但池中无更高档或至少高 %.0f%% 的健康候选"
+                                    % (effective_floor * 100, STAIR_MIN_DELTA * 100)
+                                )
                             else:
-                                if stair_enabled:
-                                    if a_below and (not a_unusable) and (not a_quarantined):
-                                        new_stage = advance_gemini_stage(
+                                note = active_reason or "当前账号额度低于阈值，但池中无更健康账号"
+                            _log_pool_exhausted(work_state, args.group, active_email, note, now, dry_run)
+                            if not dry_run:
+                                work_state.pop("pending_switch", None)
+                                save_state(work_state)
+                    elif (
+                        (not a_unusable)
+                        and (not pin_unlocked_now)
+                        and (last_sw.get("trigger") != "manual_switch_to")
+                        and (now - last_ts) < debounce_secs
+                    ):
+                        decision = "threshold_cooldown"
+                        note = "触发阈值但处于 %ds 防抖冷却期" % debounce_secs
+                        if not dry_run:
+                            save_state(work_state)
+                    else:
+                        deferred = False
+                        if urgent:
+                            trigger = "threshold_urgent"
+                        elif a_stair_upgrade:
+                            trigger = "stair_upgrade"
+                        else:
+                            trigger = "threshold_cli" if cli_only else "threshold_idle"
+                        if (not urgent) and (not cli_only):
+                            busy, busy_reason = is_desktop_busy(idle_seconds=args.idle_seconds, now=now)
+                            if busy:
+                                pend = work_state.get("pending_switch") or {}
+                                first_ts = int(pend.get("first_seen_ts") or now)
+                                if (now - first_ts) < args.idle_max_wait:
+                                    deferred = True
+                                    decision = "deferred_busy"
+                                    note = "客户端正在生成中(%s)，等待空闲(已等 %ds/%ds)" % (
+                                        busy_reason,
+                                        int(now - first_ts),
+                                        int(args.idle_max_wait),
+                                    )
+                                    if not dry_run:
+                                        work_state["pending_switch"] = {
+                                            "first_seen_ts": first_ts,
+                                            "target": picked.get("email"),
+                                            "reason": busy_reason,
+                                        }
+                                        save_state(work_state)
+                                else:
+                                    trigger = "threshold_max_wait"
+
+                        if not deferred:
+                            target_acct = picked
+                            decision = trigger
+                            if not dry_run:
+                                prev_cds = copy.deepcopy(work_state.get("account_cooldowns"))
+                                q_s = 0
+                                if active_email:
+                                    q_s = STAIR_DEBOUNCE_SECONDS if is_stair_step else _quarantine_secs_from_score(active_score, now)
+                                    set_account_cooldown(
+                                        work_state,
+                                        active_email,
+                                        now + q_s,
+                                        trigger,
+                                        now=now,
+                                        group=args.group,
+                                    )
+                                ok, _res = switch_desktop_and_cli(
+                                    picked,
+                                    work_state,
+                                    trigger,
+                                    active_email,
+                                    now=now,
+                                    cli_only=cli_only,
+                                    no_reload=args.no_reload,
+                                    sync_cursor_flag=sync_cursor_flag,
+                                    notify=not args.no_notify,
+                                    force=args.force,
+                                    extra_logs=extra_logs,
+                                )
+                                action = "switched" if ok else "error"
+                                if not ok:
+                                    if prev_cds is None:
+                                        work_state.pop("account_cooldowns", None)
+                                    else:
+                                        work_state["account_cooldowns"] = prev_cds
+                                    decision = "switch_failed"
+                                    if healed or stage_resets:
+                                        save_state(work_state)
+                                else:
+                                    if stair_enabled:
+                                        if a_below and (not a_unusable) and (not a_quarantined):
+                                            new_stage = advance_gemini_stage(
+                                                work_state,
+                                                active_email,
+                                                active_score,
+                                                stairs,
+                                                now=now,
+                                            )
+                                            log(
+                                                "STAIR_STEP_OUT from=%s to=%s eff=%s next_stage=%s(%.0f%%) debounce=%ds"
+                                                % (
+                                                    active_email,
+                                                    picked.get("email"),
+                                                    a_eff,
+                                                    format_tier_label(new_stage["floor"]),
+                                                    new_stage["floor"] * 100,
+                                                    q_s if active_email else 0,
+                                                )
+                                            )
+                                        elif a_stair_upgrade and (not a_unusable) and (not a_quarantined):
+                                            log(
+                                                "STAIR_UPGRADE from=%s to=%s from_eff=%s to_eff=%s active_tier=%s pool_tier=%s debounce=%ds"
+                                                % (
+                                                    active_email,
+                                                    picked.get("email"),
+                                                    a_eff,
+                                                    picked_score.get("effective_frac"),
+                                                    format_tier_label(active_tier_floor),
+                                                    format_tier_label(_picked_tier_floor),
+                                                    q_s if active_email else 0,
+                                                )
+                                            )
+                                        align_gemini_stage_on_enter(
                                             work_state,
-                                            active_email,
-                                            active_score,
+                                            picked.get("email"),
+                                            picked_score,
                                             stairs,
                                             now=now,
                                         )
-                                        log(
-                                            "STAIR_STEP_OUT from=%s to=%s eff=%s next_stage=%s(%.0f%%) debounce=%ds"
-                                            % (
-                                                active_email,
-                                                picked.get("email"),
-                                                a_eff,
-                                                format_tier_label(new_stage["floor"]),
-                                                new_stage["floor"] * 100,
-                                                q_s if active_email else 0,
-                                            )
-                                        )
-                                    elif a_stair_upgrade and (not a_unusable) and (not a_quarantined):
-                                        log(
-                                            "STAIR_UPGRADE from=%s to=%s from_eff=%s to_eff=%s active_tier=%s pool_tier=%s debounce=%ds"
-                                            % (
-                                                active_email,
-                                                picked.get("email"),
-                                                a_eff,
-                                                picked_score.get("effective_frac"),
-                                                format_tier_label(active_tier_floor),
-                                                format_tier_label(_picked_tier_floor),
-                                                q_s if active_email else 0,
-                                            )
-                                        )
-                                    align_gemini_stage_on_enter(
+                                    record_auto_switch(
                                         work_state,
-                                        picked.get("email"),
-                                        picked_score,
-                                        stairs,
                                         now=now,
+                                        no_notify=bool(getattr(args, "no_notify", False)),
                                     )
-                                record_auto_switch(
-                                    work_state,
-                                    now=now,
-                                    no_notify=bool(getattr(args, "no_notify", False)),
-                                )
-                                acp_reload_requested = True
-                                save_state(work_state)
-        else:
-            if (not cli_only) and desktop_acct is not None and not in_sync_cli:
-                decision = "sync_cli_to_desktop"
-                target_acct = desktop_acct
-                note = "桌面端健康，仅对齐 CLI 凭据（不重启桌面端）"
-                if not dry_run:
-                    work_state.pop("pending_switch", None)
-                    ok_cli, res_cli = _safe_sync_cli_only(
-                        desktop_acct,
-                        cli_email,
-                        no_reload=args.no_reload,
-                        sync_cursor_flag=sync_cursor_flag,
-                        force=args.force,
-                    )
-                    if ok_cli:
-                        save_state(work_state)
-                        log("CLI_SYNC_TO_DESKTOP %s -> %s" % (cli_email, desktop_email))
-                        action = "cli_synced"
-                    else:
-                        decision = "switch_failed"
-                        action = "error"
-                        note = res_cli.get("error") or "CLI 凭据同步失败"
-                        save_state(work_state)
+                                    acp_reload_requested = True
+                                    save_state(work_state)
             else:
-                if error_hits and cb_status["l1_open"]:
-                    decision = "circuit_breaker_l1_hold"
-                    note = "L1 熔断生效中 (剩余 %ds)，暂停日志 429 快通道切号" % cb_status["l1_remaining_seconds"]
-                elif stale_acp_hits:
-                    decision = "stale_acp_429_isolated"
-                    note = "旧账号 ACP 会话 429，已刷新旧号冷却并标记旧 PID 立即回收，不切当前号"
-                elif unattributed_acp_hits:
-                    decision = "acp_429_unattributed"
-                    note = "ACP 429 缺少 applyAuthResult 身份证明，拒绝隔离或切号"
-                else:
-                    decision = "pool_keep"
-                target_acct = active_acct
-                if not dry_run:
-                    work_state.pop("pending_switch", None)
-                    if args.force and active_acct is not None:
+                if (not cli_only) and desktop_acct is not None and not in_sync_cli:
+                    decision = "sync_cli_to_desktop"
+                    target_acct = desktop_acct
+                    note = "桌面端健康，仅对齐 CLI 凭据（不重启桌面端）"
+                    if not dry_run:
+                        work_state.pop("pending_switch", None)
                         ok_cli, res_cli = _safe_sync_cli_only(
-                            active_acct,
+                            desktop_acct,
                             cli_email,
                             no_reload=args.no_reload,
                             sync_cursor_flag=sync_cursor_flag,
-                            force=True,
+                            force=args.force,
                         )
                         if ok_cli:
-                            action = "forced"
+                            save_state(work_state)
+                            log("CLI_SYNC_TO_DESKTOP %s -> %s" % (cli_email, desktop_email))
+                            action = "cli_synced"
                         else:
                             decision = "switch_failed"
                             action = "error"
-                            note = res_cli.get("error") or "CLI 强制同步失败"
-                    elif cli_only and sync_cursor_flag and active_acct is not None:
-                        sync_cursor(active_acct)
-                    save_state(work_state)
+                            note = res_cli.get("error") or "CLI 凭据同步失败"
+                            save_state(work_state)
+                else:
+                    if error_hits and cb_status["l1_open"]:
+                        decision = "circuit_breaker_l1_hold"
+                        note = "L1 熔断生效中 (剩余 %ds)，暂停日志 429 快通道切号" % cb_status["l1_remaining_seconds"]
+                    elif stale_acp_hits:
+                        decision = "stale_acp_429_isolated"
+                        note = "旧账号 ACP 会话 429，已刷新旧号冷却并标记旧 PID 立即回收，不切当前号"
+                    elif unattributed_acp_hits:
+                        decision = "acp_429_unattributed"
+                        note = "ACP 429 缺少 applyAuthResult 身份证明，拒绝隔离或切号"
+                    else:
+                        decision = "pool_keep"
+                    target_acct = active_acct
+                    if not dry_run:
+                        work_state.pop("pending_switch", None)
+                        if args.force and active_acct is not None:
+                            ok_cli, res_cli = _safe_sync_cli_only(
+                                active_acct,
+                                cli_email,
+                                no_reload=args.no_reload,
+                                sync_cursor_flag=sync_cursor_flag,
+                                force=True,
+                            )
+                            if ok_cli:
+                                action = "forced"
+                            else:
+                                decision = "switch_failed"
+                                action = "error"
+                                note = res_cli.get("error") or "CLI 强制同步失败"
+                        elif cli_only and sync_cursor_flag and active_acct is not None:
+                            sync_cursor(active_acct)
+                        save_state(work_state)
 
-    if state_dirty and not dry_run and not saved_in_eval:
-        save_state(work_state)
+        if state_dirty and not dry_run and not saved_in_eval:
+            save_state(work_state)
 
     want_email = target_acct.get("email") if target_acct else None
     if cli_only:
@@ -1298,6 +1543,23 @@ def evaluate_pool_once(
 
 
 def _evaluate_legacy(args, state, now, dry_run=False):
+    if not dry_run:
+        with acquire_lock(nonblocking=False):
+            gate = gate_switch_locked("legacy:%s" % (getattr(args, "mode", "hybrid") or "hybrid"), trigger_reason="legacy")
+        if not gate.get("allowed"):
+            have_email, have_src = cli_identity()
+            return {
+                "ok": False,
+                "mode": args.mode,
+                "decision": "work_lease_hold",
+                "action": "none",
+                "cli_account": have_email,
+                "cli_source": have_src,
+                "acp_reload_requested": False,
+                "work_lease_blocked": True,
+                "reason": gate.get("reason"),
+                "work_lease": gate,
+            }, 5
     source = args.source or "auto"
     follow_acct, reason, meta = tools_active_account(source)
     have_email, have_src = cli_identity()
@@ -1403,6 +1665,26 @@ def _handle_switch_to(args):
     extra_logs = getattr(args, "extra_log", None) or []
     pin_ttl = _resolve_pin_ttl(args)
     with acquire_lock(nonblocking=False):
+        gate = gate_switch_locked(
+            "manual:switch_to",
+            force_preempt=bool(getattr(args, "force_preempt", False)),
+            trigger_reason="manual_switch_to",
+        )
+        if not gate.get("allowed"):
+            payload = {
+                "ok": False,
+                "action": "none",
+                "error": gate.get("reason"),
+                "reason": gate.get("reason"),
+                "work_lease_blocked": True,
+                "acp_reload_requested": False,
+                "work_lease": gate,
+            }
+            if args.json:
+                print(json.dumps(payload, ensure_ascii=False))
+            else:
+                print("ERROR work_lease 阻塞切号: %s" % gate.get("reason"), file=sys.stderr)
+            return 5
         now = time.time()
         state = load_state()
         if is_dual_model_gate_enabled():
@@ -1505,6 +1787,23 @@ def _handle_rotate(args):
     trigger = "rotate_%s" % rotate_reason
 
     with acquire_lock(nonblocking=False):
+        gate = gate_switch_locked(
+            "manual:rotate",
+            force_preempt=bool(getattr(args, "force_preempt", False)),
+            trigger_reason="manual_rotate",
+        )
+        if not gate.get("allowed"):
+            payload = {
+                "ok": False,
+                "action": "none",
+                "error": gate.get("reason"),
+                "reason": gate.get("reason"),
+                "work_lease_blocked": True,
+                "acp_reload_requested": False,
+                "work_lease": gate,
+            }
+            _emit(payload, "work_lease 阻塞切号: %s" % gate.get("reason"), is_error=True)
+            return 5
         now = time.time()
         state = load_state()
         cli_email, _ = cli_identity()
