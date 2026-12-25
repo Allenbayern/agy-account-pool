@@ -833,11 +833,14 @@ def _is_consuming_quota(score):
 
 
 def _weekly_priority_key(score):
-    """Return (band, reset_left_s) prioritizing fastest-resetting active Gemini weekly quota.
+    """Return (band, reset_left_s) prioritizing fastest-resetting Gemini weekly quota.
 
-    band 0: weekly bucket already consuming (< 100%, non-projected) with a future weekly reset -> sort by weekly_reset_left_s
-    band 1: no active weekly consumption, fallback to consuming 5h/model window -> sort by bottleneck_reset_left_s
-    band 2: untouched 100% or no future reset -> 10**12
+    band 0: has weekly bucket (non-projected, whether 100% or < 100%) with a future
+            weekly_reset_left_s > 0 -> sort by weekly_reset_left_s ascending so
+            soon-to-reset weekly quota is used before it expires.
+    band 1: no weekly bucket (or no future weekly reset), fallback to consuming
+            5h/model window -> sort by bottleneck_reset_left_s ascending.
+    band 2: unknown, projected_reset, or no future weekly/consuming reset -> 10**12.
     """
     if not score or not score.get("known") or score.get("projected_reset"):
         return (2, 10**12)
@@ -846,7 +849,6 @@ def _weekly_priority_key(score):
     if (
         score.get("has_weekly_bucket")
         and wk_frac is not None
-        and wk_frac < 1.0 - 1e-9
         and wk_left > 0
     ):
         return (0, wk_left)
@@ -884,7 +886,7 @@ def pick_healthy(threshold, exclude_email=None, now=None, group="gemini", cooldo
         quarantined = 1 if (q_left > 0 or _is_reset_waiting(s)) else 0
         if not s["known"]:
             if norm_group == "gemini":
-                return (quarantined, 2, 1, 1, 2, 10**12, 0.0, 0.0, 0)
+                return (quarantined, 2, 1, 1, 2, 10**12, 1, 0.0, 0.0, 0)
             return (quarantined, 2, 1, 1, 1, 0.0, 0.0, 0)
         below = 0 if _above_threshold(s["effective_frac"], threshold) else 1
         fresh = 0 if not s["stale"] else 1
@@ -894,20 +896,11 @@ def pick_healthy(threshold, exclude_email=None, now=None, group="gemini", cooldo
         w5 = s["weekly_5h"] if s["weekly_5h"] is not None else 0.0
         r_left = int(s.get("reset_left_s") or 0)
         if norm_group == "gemini":
-            wk_left = int(s.get("weekly_reset_left_s") or 0)
-            bn_left = int(s.get("bottleneck_reset_left_s") or r_left or 0)
-            if below == 0 and s.get("active_weekly_ready") and wk_left > 0:
-                prio_band, imminent_key = 0, wk_left
-            elif (
-                below == 0
-                and (not s.get("has_weekly_bucket"))
-                and bn_left > 0
-                and _is_consuming_quota(s)
-            ):
-                prio_band, imminent_key = 1, bn_left
+            if below == 0:
+                prio_band, imminent_key = _weekly_priority_key(s)
             else:
                 prio_band, imminent_key = 2, 10**12
-            return (quarantined, below, fresh, projected, prio_band, imminent_key, -eff, -w5, r_left)
+            return (quarantined, below, fresh, projected, prio_band, imminent_key, active_weekly_rank, -eff, -w5, r_left)
         return (quarantined, below, fresh, projected, active_weekly_rank, -eff, -w5, r_left)
 
     table.sort(key=rank)
@@ -1261,9 +1254,10 @@ def pick_healthy_stair(
         fresh = 0 if not s["stale"] else 1
         projected = 1 if s.get("projected_reset") else 0
         prio_band, imminent_key = _weekly_priority_key(s)
+        active_weekly_rank = 0 if s.get("active_weekly_ready") else 1
         eff = s["effective_frac"] if s["effective_frac"] is not None else 0.0
         w5 = s["weekly_5h"] if s["weekly_5h"] is not None else 0.0
-        return (fresh, projected, prio_band, imminent_key, -eff, -w5)
+        return (fresh, projected, prio_band, imminent_key, active_weekly_rank, -eff, -w5)
 
     def _table_rank(item):
         acct, s = item
@@ -1271,7 +1265,7 @@ def pick_healthy_stair(
         q_left = quarantine_left(cds, em, now, group=group)
         quarantined = 1 if q_left > 0 else 0
         if not s.get("known"):
-            return (quarantined, 1, 1, 1, 2, 10**12, 0.0, 0.0)
+            return (quarantined, 1, 1, 1, 2, 10**12, 1, 0.0, 0.0)
         elig_floor = 0 if _eligible_for_tier(acct, s, min_floor) else 1
         return (quarantined, elig_floor) + _stair_rank(item)
 
@@ -1353,6 +1347,7 @@ def describe_table(
         q_left = quarantine_left(cds, em_low, now, group=group)
         r_left = int(s.get("reset_left_s") or 0)
         bn_left = int(s.get("bottleneck_reset_left_s") or 0)
+        wk_left = int(s.get("weekly_reset_left_s") or 0)
         stair_extra = None
         if stairs:
             eff = s.get("effective_frac")
@@ -1391,6 +1386,8 @@ def describe_table(
             "reset_ts": s.get("reset_ts"),
             "reset_left_s": r_left,
             "reset_left_human": format_duration_short(r_left) if r_left > 0 else "",
+            "weekly_reset_left_s": wk_left,
+            "weekly_reset_left_human": format_duration_short(wk_left) if wk_left > 0 else "",
             "bottleneck_window": s.get("bottleneck_window"),
             "bottleneck_reset_ts": s.get("bottleneck_reset_ts"),
             "bottleneck_reset_left_s": bn_left,

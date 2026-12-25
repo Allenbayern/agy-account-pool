@@ -16,6 +16,7 @@ from .config import (
     STAIR_BURN_THROUGH_SECONDS,
     STAIR_DEBOUNCE_SECONDS,
     STAIR_MIN_DELTA,
+    WEEKLY_RESET_SWITCH_MIN_ADVANTAGE_SECONDS,
     acquire_lock,
     is_account_allowed,
     load_state,
@@ -86,6 +87,35 @@ from .switcher import (
     trigger_acp_reload_async,
 )
 from .work_lease import gate_switch_locked
+
+
+def _has_meaningfully_shorter_weekly_reset(
+    active_score,
+    cand_score,
+    min_advantage_s=WEEKLY_RESET_SWITCH_MIN_ADVANTAGE_SECONDS,
+):
+    """True when a fresh healthy candidate has a future weekly reset meaningfully sooner than active."""
+    if not cand_score or not cand_score.get("known"):
+        return False
+    if cand_score.get("stale") or cand_score.get("projected_reset"):
+        return False
+    if not cand_score.get("has_weekly_bucket") or cand_score.get("weekly_frac") is None:
+        return False
+    cand_wk_left = int(cand_score.get("weekly_reset_left_s") or 0)
+    if cand_wk_left <= 0:
+        return False
+    if not active_score or not active_score.get("known"):
+        return False
+    active_has_future_weekly = bool(
+        active_score.get("has_weekly_bucket")
+        and active_score.get("weekly_frac") is not None
+        and (not active_score.get("projected_reset"))
+        and int(active_score.get("weekly_reset_left_s") or 0) > 0
+    )
+    if not active_has_future_weekly:
+        return True
+    active_wk_left = int(active_score.get("weekly_reset_left_s") or 0)
+    return (cand_wk_left + max(0, int(min_advantage_s))) <= active_wk_left
 
 
 def _log_pool_exhausted(state, group, active_email, note, now, dry_run):
@@ -1154,7 +1184,44 @@ def evaluate_pool_once(
                 if float(pool_tier_floor) > active_tier_floor + 1e-12:
                     a_stair_upgrade = True
 
-            if a_unusable or a_quarantined or a_below or a_stair_upgrade:
+            a_weekly_reset_upgrade = False
+            wk_upgrade_candidate = None
+            wk_upgrade_score = None
+            if (
+                normalize_group(args.group) == "gemini"
+                and (not a_unusable)
+                and (not a_quarantined)
+                and (not a_below)
+                and (not a_stair_upgrade)
+                and active_score["known"]
+                and (not (stair_enabled and active_stage and active_stage.get("burn_through")))
+            ):
+                if stair_enabled:
+                    _wk_cand, _wk_cand_score, _, _, _ = pick_healthy_stair(
+                        stairs,
+                        exclude_email=active_email,
+                        now=now,
+                        group=args.group,
+                        cooldowns=cds,
+                        require_upgrade=False,
+                        state=work_state,
+                    )
+                else:
+                    _wk_cand, _wk_cand_score, _ = pick_healthy(
+                        args.threshold,
+                        exclude_email=active_email,
+                        now=now,
+                        group=args.group,
+                        cooldowns=cds,
+                        allow_fallback=False,
+                        state=work_state,
+                    )
+                if _wk_cand is not None and _has_meaningfully_shorter_weekly_reset(active_score, _wk_cand_score):
+                    a_weekly_reset_upgrade = True
+                    wk_upgrade_candidate = _wk_cand
+                    wk_upgrade_score = _wk_cand_score
+
+            if a_unusable or a_quarantined or a_below or a_stair_upgrade or a_weekly_reset_upgrade:
                 is_zero_depleted = bool(
                     active_score["known"]
                     and (
@@ -1173,7 +1240,12 @@ def evaluate_pool_once(
                         saved_in_eval = True
                 else:
                     _picked_tier_floor = None
-                    if stair_enabled:
+                    if a_weekly_reset_upgrade:
+                        urgent = False
+                        is_stair_step = True
+                        picked = wk_upgrade_candidate
+                        picked_score = wk_upgrade_score
+                    elif stair_enabled:
                         urgent = a_unusable or a_quarantined or is_zero_depleted
                         is_stair_step = bool(
                             (not a_unusable)
@@ -1216,7 +1288,17 @@ def evaluate_pool_once(
                                 or float(_picked_tier_floor) <= active_tier_floor + 1e-12
                                 or slower_reset_upgrade
                             ):
-                                picked = None
+                                if (
+                                    picked is not None
+                                    and normalize_group(args.group) == "gemini"
+                                    and (not slower_reset_upgrade)
+                                    and _has_meaningfully_shorter_weekly_reset(active_score, picked_score)
+                                ):
+                                    a_weekly_reset_upgrade = True
+                                    is_stair_step = True
+                                    urgent = False
+                                else:
+                                    picked = None
                     else:
                         urgent = (
                             a_unusable
@@ -1295,6 +1377,8 @@ def evaluate_pool_once(
                         deferred = False
                         if urgent:
                             trigger = "threshold_urgent"
+                        elif a_weekly_reset_upgrade:
+                            trigger = "weekly_reset_upgrade"
                         elif a_stair_upgrade:
                             trigger = "stair_upgrade"
                         else:
@@ -1361,6 +1445,17 @@ def evaluate_pool_once(
                                     if healed or stage_resets:
                                         save_state(work_state)
                                 else:
+                                    if a_weekly_reset_upgrade and (not a_unusable) and (not a_quarantined):
+                                        log(
+                                            "WEEKLY_RESET_UPGRADE from=%s to=%s from_wk_left_s=%d to_wk_left_s=%d debounce=%ds"
+                                            % (
+                                                active_email,
+                                                picked.get("email"),
+                                                int(active_score.get("weekly_reset_left_s") or 0),
+                                                int((picked_score or {}).get("weekly_reset_left_s") or 0),
+                                                q_s if active_email else 0,
+                                            )
+                                        )
                                     if stair_enabled:
                                         if a_below and (not a_unusable) and (not a_quarantined):
                                             new_stage = advance_gemini_stage(
@@ -1381,7 +1476,7 @@ def evaluate_pool_once(
                                                     q_s if active_email else 0,
                                                 )
                                             )
-                                        elif a_stair_upgrade and (not a_unusable) and (not a_quarantined):
+                                        elif a_stair_upgrade and (not a_weekly_reset_upgrade) and (not a_unusable) and (not a_quarantined):
                                             log(
                                                 "STAIR_UPGRADE from=%s to=%s from_eff=%s to_eff=%s active_tier=%s pool_tier=%s debounce=%ds"
                                                 % (

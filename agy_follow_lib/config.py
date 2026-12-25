@@ -44,6 +44,11 @@ STAIR_MIN_DELTA = 0.03
 STAIR_DEBOUNCE_SECONDS = MIN_QUARANTINE_SECONDS
 STAIR_RECOVERY_RESET_ADVANCE_SECONDS = 600
 STAIR_RECOVERY_EFF_JUMP = 0.15
+# 主动周配额重置优先切换的最小领先防抖（6 小时）：仅当池内健康候选的周重置时间
+# 比当前健康账号至少短 6 小时（或当前号无未来周重置而候选有）时，才触发非紧急切换，避免震荡。
+WEEKLY_RESET_SWITCH_MIN_ADVANTAGE_SECONDS = int(
+    os.environ.get("AGY_WEEKLY_RESET_SWITCH_MIN_ADVANTAGE_SECONDS", str(6 * 3600))
+)
 # 目标号安全下限（2026-12-11 事故修复）：T0% 阶梯允许 eff 仅 0.001 的号成为切换目标，
 # 结果切进一个“即将枯死”的号后额度立刻归零，守护只能干等重置（实测干等 61 分钟）。
 # 任何切换目标都必须严格高于 max(阶梯下限, 本安全下限)，否则宁可 HOLD 并记 pool_exhausted。

@@ -2244,6 +2244,125 @@ class TestAgyAccountPool(unittest.TestCase):
 
         self.assertIs(switch_decision.prune_cooldowns, quota.prune_cooldowns)
 
+    def test_47_full_weekly_shorter_reset_priority_and_idle_switch(self):
+        now = int(time.time())
+        stairs = (0.20, 0.10, 0.05, 0.00)
+
+        def _mk(aid, email, w5h, weekly, h5_off_s, wk_off_s, obs_ts=None, has_weekly=True):
+            a = _acct_payload(aid, email, w5h=w5h, weekly=weekly, gem_pct=int(round(min(w5h, weekly) * 100)), now=(now if obs_ts is None else obs_ts))
+            h5_iso = _dt.datetime.fromtimestamp(now + h5_off_s, tz=_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            if has_weekly:
+                wk_iso = _dt.datetime.fromtimestamp(now + wk_off_s, tz=_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                a["quota"]["quota_groups"][0]["buckets"][0]["reset_time"] = wk_iso
+                a["quota"]["quota_groups"][0]["buckets"][1]["reset_time"] = h5_iso
+            else:
+                a["quota"]["quota_groups"][0]["buckets"] = [b for b in a["quota"]["quota_groups"][0]["buckets"] if b.get("window") != "weekly"]
+                a["quota"]["quota_groups"][0]["buckets"][0]["reset_time"] = h5_iso
+            return a
+
+        # 1) Untouched 100% account resetting in 4.6h gets band 0 and beats consuming 98% resetting in 150.8h
+        a_full_4h = _mk("id-4h", "full4h@example.com", 1.0, 1.0, 4 * 3600, int(4.6 * 3600))
+        a_full_6h = _mk("id-6h", "full6h@example.com", 1.0, 1.0, 4 * 3600, int(6.6 * 3600))
+        a_used_150h = _mk("id-150h", "used150h@example.com", 0.91, 0.98, 4 * 3600, int(150.8 * 3600))
+        s_full_4h = quota.quota_score(a_full_4h, now=now, group="gemini", threshold=0.20)
+        s_used_150h = quota.quota_score(a_used_150h, now=now, group="gemini", threshold=0.20)
+        self.assertEqual(quota._weekly_priority_key(s_full_4h)[0], 0)
+        self.assertLess(quota._weekly_priority_key(s_full_4h)[1], quota._weekly_priority_key(s_used_150h)[1])
+
+        self._write_custom_pool([a_used_150h, a_full_6h, a_full_4h], desktop_id="id-150h")
+        p_stair, _, table_stair, _, _ = quota.pick_healthy_stair(stairs, now=now)
+        self.assertEqual(p_stair["email"], "full4h@example.com")
+        p_plain, _, _ = quota.pick_healthy(0.15, now=now, group="gemini")
+        self.assertEqual(p_plain["email"], "full4h@example.com")
+
+        # 2) describe_table includes weekly_reset_left_s & weekly_reset_left_human
+        rows = quota.describe_table(table_stair, None, "used150h@example.com", now=now, threshold=0.20, group="gemini", stairs=stairs)
+        self.assertGreater(rows[0]["weekly_reset_left_s"], 0)
+        self.assertTrue(bool(rows[0]["weekly_reset_left_human"]))
+
+        # 3) No-weekly-bucket fallback: consuming 5h bucket (band 1) beats untouched no-weekly (band 2)
+        a_nowk_used = _mk("id-nwu", "nowkused@example.com", 0.60, 0.60, 3600, 0, has_weekly=False)
+        a_nowk_full = _mk("id-nwf", "nowkfull@example.com", 1.0, 1.0, 3600, 0, has_weekly=False)
+        self.assertEqual(quota._weekly_priority_key(quota.quota_score(a_nowk_used, now=now, group="gemini", threshold=0.20))[0], 1)
+        self.assertEqual(quota._weekly_priority_key(quota.quota_score(a_nowk_full, now=now, group="gemini", threshold=0.20))[0], 2)
+        self._write_custom_pool([a_nowk_full, a_nowk_used])
+        self.assertEqual(quota.pick_healthy_stair(stairs, now=now)[0]["email"], "nowkused@example.com")
+
+        # 4) Proactive weekly_reset_upgrade switches healthy active (150.8h) -> healthy shorter-reset candidate (4.6h)
+        args_cli = self._args(cli_only=True, stair_thresholds="0.20,0.10,0.05,0.00")
+        self._write_custom_pool([a_used_150h, a_full_6h, a_full_4h], desktop_id="id-150h")
+        switcher.sync_cli_only(a_used_150h, no_reload=True, sync_cursor_flag=False, force=True)
+        state = {}
+        st_sw = engine.evaluate_pool_once(args_cli, state, now=now, dry_run=False)
+        self.assertEqual(st_sw["decision"], "weekly_reset_upgrade")
+        self.assertEqual(st_sw["action"], "switched")
+        self.assertEqual(st_sw["target_account"], "full4h@example.com")
+        self.assertEqual(quota.quarantine_left(state, "used150h@example.com", now=now, group="gemini"), config.STAIR_DEBOUNCE_SECONDS)
+        self.assertNotIn("used150h@example.com", state.get("gemini_stages") or {})
+
+        # 5) Anti-thrash debounce: candidate only 5h59m sooner (< 6h) stays pool_keep
+        a_act_10h = _mk("id-a10", "act10h@example.com", 1.0, 1.0, 4 * 3600, 10 * 3600)
+        a_cand_4h01 = _mk("id-c401", "cand4h01@example.com", 1.0, 1.0, 4 * 3600, 4 * 3600 + 60)
+        self._write_custom_pool([a_act_10h, a_cand_4h01], desktop_id="id-a10")
+        switcher.sync_cli_only(a_act_10h, no_reload=True, sync_cursor_flag=False, force=True)
+        st_deb = engine.evaluate_pool_once(args_cli, {}, now=now, dry_run=False)
+        self.assertEqual(st_deb["decision"], "pool_keep")
+        self.assertEqual(st_deb["target_account"], "act10h@example.com")
+
+        # 6) Stale or projected candidate must NOT trigger weekly_reset_upgrade
+        a_stale_1h = _mk("id-st", "stale1h@example.com", 1.0, 1.0, 3600, 3600, obs_ts=now - 15 * 3600)
+        self._write_custom_pool([a_used_150h, a_stale_1h], desktop_id="id-150h")
+        switcher.sync_cli_only(a_used_150h, no_reload=True, sync_cursor_flag=False, force=True)
+        st_stale = engine.evaluate_pool_once(args_cli, {}, now=now, dry_run=False)
+        self.assertEqual(st_stale["decision"], "pool_keep")
+
+        # 7) Active account without future weekly reset DOES switch to fresh candidate with future weekly reset
+        self._write_custom_pool([a_nowk_full, a_full_4h], desktop_id="id-nwf")
+        switcher.sync_cli_only(a_nowk_full, no_reload=True, sync_cursor_flag=False, force=True)
+        st_nowk = engine.evaluate_pool_once(args_cli, {}, now=now, dry_run=False)
+        self.assertEqual(st_nowk["decision"], "weekly_reset_upgrade")
+        self.assertEqual(st_nowk["target_account"], "full4h@example.com")
+
+        # 8) Safety gates: manual_pin and L1 circuit breaker block weekly_reset_upgrade
+        self._write_custom_pool([a_used_150h, a_full_4h], desktop_id="id-150h")
+        switcher.sync_cli_only(a_used_150h, no_reload=True, sync_cursor_flag=False, force=True)
+        st_pin = engine.evaluate_pool_once(
+            args_cli,
+            {"manual_pin": {"email": "used150h@example.com", "pinned_at": now - 10, "expires_at": now + 3600, "ttl_seconds": 3600, "source": "cli"}},
+            now=now,
+            dry_run=False,
+        )
+        self.assertEqual(st_pin["decision"], "manual_pin_hold")
+
+        from agy_follow_lib import cooldown_policy
+        l1_state = {}
+        cooldown_policy.record_auto_switch(l1_state, now=now - 120, no_notify=True)
+        cooldown_policy.record_auto_switch(l1_state, now=now - 60, no_notify=True)
+        cooldown_policy.record_auto_switch(l1_state, now=now - 10, no_notify=True)
+        st_l1 = engine.evaluate_pool_once(args_cli, l1_state, now=now, dry_run=False)
+        self.assertEqual(st_l1["decision"], "circuit_breaker_l1_hold")
+
+        # 9) Desktop busy defers non-urgent weekly_reset_upgrade when cli_only=False
+        args_desk = self._args(cli_only=False, stair_thresholds="0.20,0.10,0.05,0.00", idle_seconds=60, idle_max_wait=300)
+        with patch.object(switch_decision, "is_desktop_busy", return_value=(True, "streaming")):
+            st_busy = engine.evaluate_pool_once(args_desk, {"last_observed_desktop_email": "used150h@example.com"}, now=now, dry_run=False)
+        self.assertEqual(st_busy["decision"], "deferred_busy")
+
+        # 10) Stair upgrade fallback: active T10% (4d), pool has T20% (4d) + T5% (12h) -> picks T5% (12h) via weekly_reset_upgrade
+        a_t10_4d = _mk("id-t10", "t10@example.com", 0.14, 0.14, 4 * 3600, 4 * 86400)
+        a_t20_4d = _mk("id-t20", "t20@example.com", 0.50, 0.50, 4 * 3600, 4 * 86400)
+        a_t5_12h = _mk("id-t5", "t5@example.com", 0.80, 0.09, 4 * 3600, 12 * 3600)
+        self._write_custom_pool([a_t10_4d, a_t20_4d, a_t5_12h], desktop_id="id-t10")
+        switcher.sync_cli_only(a_t10_4d, no_reload=True, sync_cursor_flag=False, force=True)
+        st_fb = engine.evaluate_pool_once(
+            args_cli,
+            {"gemini_stages": {"t10@example.com": {"stage_idx": 1, "floor": 0.10, "reset_ts": now + 4 * 86400, "last_eff": 0.18, "updated_at": now - 600}}},
+            now=now,
+            dry_run=False,
+        )
+        self.assertEqual(st_fb["decision"], "weekly_reset_upgrade")
+        self.assertEqual(st_fb["target_account"], "t5@example.com")
+
 
 if __name__ == "__main__":
     unittest.main()
