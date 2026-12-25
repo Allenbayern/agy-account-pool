@@ -159,7 +159,7 @@ class TestPhase4aModularAndContracts(unittest.TestCase):
         self.assertEqual(data["active_account"], "alpha@example.com")
         self.assertTrue(data["in_sync"])
         self.assertEqual(data["pool_summary"]["total"], 2)
-        self.assertEqual(data["pool_summary"]["healthy"], 1)
+        self.assertEqual(data["pool_summary"]["healthy"], 2)
         self.assertEqual(data["active_quota"]["effective_pct"], 65.0)
         # Strictly read-only: state.json must NOT be created
         self.assertFalse(os.path.exists(state_path))
@@ -193,7 +193,7 @@ class TestPhase4aModularAndContracts(unittest.TestCase):
         self.assertEqual(q["matched_model_id"], "gemini-4-hydrogen")
         self.assertEqual(q["active_remaining_pct"], 12.0)
         self.assertEqual(q["pool_max_remaining_pct"], 85.0)
-        self.assertEqual(q["pool_healthy_accounts"], 1)
+        self.assertEqual(q["pool_healthy_accounts"], 2)
         self.assertEqual(q["status"], "low")
         self.assertTrue(q["warning"])
 
@@ -259,6 +259,81 @@ class TestPhase4aModularAndContracts(unittest.TestCase):
             self.assertIn(key, svc_tmpl)
         self.assertIn("StartLimitBurst=5", svc_tmpl)
         self.assertIn("ExitTimeOut", plist_tmpl)
+
+    def test_6_status_json_and_table_sorted_by_weekly_then_5h_reset(self):
+        now = int(time.time())
+
+        def _mk(email, g5h, gwk, h5_off_s, wk_off_s, disabled=False):
+            p = _acct_payload(email, gemini_5h=g5h, gemini_weekly=gwk, now=now)
+            p["disabled"] = disabled
+            h5_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now + h5_off_s))
+            wk_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now + wk_off_s))
+            p["quota"]["quota_groups"][0]["buckets"] = [
+                {"window": "weekly", "remaining_fraction": gwk, "reset_time": wk_iso, "observed_at": now * 1000},
+                {"window": "5h", "remaining_fraction": g5h, "reset_time": h5_iso, "observed_at": now * 1000},
+            ]
+            for m in p["quota"]["models"]:
+                if "gemini" in m["name"]:
+                    m["reset_time"] = h5_iso
+            return p
+
+        self._seed(
+            [
+                _mk("slow_wk@example.com", 0.90, 0.90, 1800, 5 * 86400),
+                _mk("same_wk_5h_slow@example.com", 0.80, 0.80, 4 * 3600, 2 * 86400),
+                _mk("same_wk_5h_fast@example.com", 0.80, 0.80, 1200, 2 * 86400),
+                _mk("disabled_fast@example.com", 0.95, 0.95, 600, 3600, disabled=True),
+            ],
+            active_email="slow_wk@example.com",
+        )
+        state_path = os.environ["AGY_STATE_PATH"]
+        self.assertFalse(os.path.exists(state_path))
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = engine.main(["status", "--json", "--cli-only"])
+        self.assertEqual(rc, 0)
+        raw = buf.getvalue()
+        self.assertNotIn("ya29.", raw)
+        self.assertNotIn("1//", raw)
+        self.assertNotIn("id_token", raw)
+        data = json.loads(raw)
+        self.assertFalse(os.path.exists(state_path))
+
+        accts = data["accounts"]
+        self.assertEqual(
+            [a["email"] for a in accts],
+            [
+                "same_wk_5h_fast@example.com",
+                "same_wk_5h_slow@example.com",
+                "slow_wk@example.com",
+                "disabled_fast@example.com",
+            ],
+        )
+        self.assertEqual([a["switch_order"] for a in accts], [1, 2, 3, 4])
+        self.assertGreater(accts[0]["weekly_reset_left_s"], 0)
+        self.assertTrue(accts[0]["weekly_reset_in"])
+        self.assertGreater(accts[0]["five_h_reset_left_s"], 0)
+        self.assertTrue(accts[0]["five_h_reset_in"])
+        self.assertLess(accts[0]["five_h_reset_left_s"], accts[1]["five_h_reset_left_s"])
+
+        aq = data["active_quota"]
+        self.assertGreater(aq["weekly_reset_left_s"], 0)
+        self.assertTrue(aq["weekly_reset_in"])
+        self.assertGreater(aq["five_h_reset_left_s"], 0)
+        self.assertTrue(aq["five_h_reset_in"])
+
+        tbuf = io.StringIO()
+        with contextlib.redirect_stdout(tbuf):
+            rc_t = engine.main(["status", "--table", "--cli-only"])
+        self.assertEqual(rc_t, 0)
+        tbl = tbuf.getvalue()
+        self.assertIn("WK_RST", tbl)
+        self.assertIn("5H_RST", tbl)
+        tbl_body = tbl.split("-" * 98, 1)[1]
+        self.assertLess(tbl_body.index("same_wk_5h_fast@example.com"), tbl_body.index("same_wk_5h_slow@example.com"))
+        self.assertLess(tbl_body.index("same_wk_5h_slow@example.com"), tbl_body.index("slow_wk@example.com"))
+        self.assertLess(tbl_body.index("slow_wk@example.com"), tbl_body.index("disabled_fast@example.com"))
 
 
 if __name__ == "__main__":

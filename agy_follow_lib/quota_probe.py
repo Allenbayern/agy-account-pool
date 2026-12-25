@@ -6,7 +6,7 @@ import datetime as _dt
 import os
 import time
 
-from .config import STAIR_BURN_THROUGH_SECONDS, load_state
+from .config import STAIR_BURN_THROUGH_SECONDS, get_effective_policy, load_state
 from .cooldown_policy import _format_manual_pin_status, get_circuit_breaker_status
 from .model_entitlement import (
     get_account_entitlement_entry,
@@ -27,6 +27,7 @@ from .quota import (
     quota_score,
     reconcile_cooldowns,
     reconcile_gemini_stages,
+    sort_pool_table,
     tier_index_for_eff,
     tools_active_account,
     usable,
@@ -45,8 +46,10 @@ def _empty_score():
         "weekly_5h": None,
         "w5h_frac": None,
         "w5h_reset_ts": None,
+        "w5h_reset_left_s": 0,
         "weekly_frac": None,
         "weekly_reset_ts": None,
+        "weekly_reset_left_s": 0,
         "models_min_frac": None,
         "effective_frac": None,
         "zero_models": [],
@@ -144,7 +147,14 @@ def _find_model_entry(acct, model_name, now=None):
     return str(best.get("name") or ""), pct_val, r_left
 
 
-def _load_readonly_pool_context(group="gemini", threshold=0.15, cli_only=False, stair_thresholds="0.20,0.10,0.05,0.00", burn_through_seconds=STAIR_BURN_THROUGH_SECONDS, state=None, now=None):
+def _load_readonly_pool_context(group="gemini", threshold=None, cli_only=False, stair_thresholds=None, burn_through_seconds=None, state=None, now=None):
+    pol = get_effective_policy()
+    if threshold is None:
+        threshold = pol["threshold"]
+    if stair_thresholds is None:
+        stair_thresholds = pol["stair_thresholds"]
+    if burn_through_seconds is None:
+        burn_through_seconds = pol["burn_through_seconds"]
     now = float(now if now is not None else time.time())
     work_state = copy.deepcopy(state if isinstance(state, dict) else load_state())
     accounts = list_accounts()
@@ -179,6 +189,15 @@ def _load_readonly_pool_context(group="gemini", threshold=0.15, cli_only=False, 
     for acct in accounts:
         sc = quota_score(acct, now=now, group=group, threshold=score_threshold)
         table.append((acct, sc))
+    table = sort_pool_table(
+        table,
+        threshold=score_threshold,
+        group=group,
+        cooldowns=cds,
+        now=now,
+        stairs=stairs if stair_enabled else None,
+        state=work_state,
+    )
 
     rows = describe_table(
         table,
@@ -229,12 +248,16 @@ def _load_readonly_pool_context(group="gemini", threshold=0.15, cli_only=False, 
 
 def probe_pool_status(args=None, state=None, now=None):
     """Build a strictly read-only, secret-free pool status snapshot (pool-status-v1)."""
-    group = getattr(args, "group", "gemini") or "gemini"
-    threshold = float(getattr(args, "threshold", 0.15))
+    pol = get_effective_policy()
+    group = getattr(args, "group", None) or pol["group"]
+    raw_threshold = getattr(args, "threshold", None)
+    threshold = float(pol["threshold"] if raw_threshold is None else raw_threshold)
     cli_only = bool(getattr(args, "cli_only", False))
     mode = getattr(args, "mode", "pool") or "pool"
-    stair_thresholds = getattr(args, "stair_thresholds", "0.20,0.10,0.05,0.00")
-    burn_s = int(getattr(args, "burn_through_seconds", STAIR_BURN_THROUGH_SECONDS))
+    raw_stairs = getattr(args, "stair_thresholds", None)
+    stair_thresholds = pol["stair_thresholds"] if raw_stairs is None else raw_stairs
+    raw_burn = getattr(args, "burn_through_seconds", None)
+    burn_s = int(pol["burn_through_seconds"] if raw_burn is None else raw_burn)
 
     ctx = _load_readonly_pool_context(
         group=group,
@@ -258,7 +281,7 @@ def probe_pool_status(args=None, state=None, now=None):
     exhausted_count = 0
     active_score = _empty_score()
 
-    for (acct, sc), row in zip(ctx["table"], ctx["rows"]):
+    for switch_order, ((acct, sc), row) in enumerate(zip(ctx["table"], ctx["rows"]), start=1):
         em = acct.get("email") or ""
         em_low = em.lower()
         is_usable = bool(usable(acct))
@@ -277,10 +300,13 @@ def probe_pool_status(args=None, state=None, now=None):
         elif is_usable and sc.get("known") and not row.get("below_threshold"):
             healthy_count += 1
 
+        wk_left_s = int(sc.get("weekly_reset_left_s") or 0)
+        w5h_left_s = int(sc.get("w5h_reset_left_s") or 0)
         gate_elig, gate_reason, gate_entry = is_account_entitlement_eligible(ctx["work_state"], acct, now=now_ts)
         gate_entry = gate_entry or get_account_entitlement_entry(ctx["work_state"], acct) or {}
         acct_rows.append(
             {
+                "switch_order": switch_order,
                 "email": em,
                 "is_active": is_active,
                 "is_desktop": bool(row.get("is_desktop_account")),
@@ -296,6 +322,10 @@ def probe_pool_status(args=None, state=None, now=None):
                 "models_min_pct": _frac_to_pct(sc.get("models_min_frac")),
                 "reset_left_s": int(sc.get("bottleneck_reset_left_s") or sc.get("reset_left_s") or 0),
                 "reset_in": format_duration_short(sc.get("bottleneck_reset_left_s") or sc.get("reset_left_s") or 0),
+                "weekly_reset_left_s": wk_left_s,
+                "weekly_reset_in": format_duration_short(wk_left_s) if wk_left_s > 0 else "",
+                "five_h_reset_left_s": w5h_left_s,
+                "five_h_reset_in": format_duration_short(w5h_left_s) if w5h_left_s > 0 else "",
                 "quarantine_left_s": q_left,
                 "tier_label": row.get("tier_label"),
                 "stage_label": row.get("stage_label"),
@@ -306,6 +336,8 @@ def probe_pool_status(args=None, state=None, now=None):
         )
 
     active_reset_s = int(active_score.get("bottleneck_reset_left_s") or active_score.get("reset_left_s") or 0)
+    active_wk_left_s = int(active_score.get("weekly_reset_left_s") or 0)
+    active_w5h_left_s = int(active_score.get("w5h_reset_left_s") or 0)
     return {
         "schema_version": STATUS_SCHEMA_VERSION,
         "generated_at": _utc_iso(now_ts),
@@ -333,6 +365,10 @@ def probe_pool_status(args=None, state=None, now=None):
             "models_min_pct": _frac_to_pct(active_score.get("models_min_frac")),
             "reset_left_s": active_reset_s,
             "reset_in": format_duration_short(active_reset_s) if active_reset_s > 0 else "",
+            "weekly_reset_left_s": active_wk_left_s,
+            "weekly_reset_in": format_duration_short(active_wk_left_s) if active_wk_left_s > 0 else "",
+            "five_h_reset_left_s": active_w5h_left_s,
+            "five_h_reset_in": format_duration_short(active_w5h_left_s) if active_w5h_left_s > 0 else "",
         },
         "manual_pin": _format_manual_pin_status(ctx["work_state"].get("manual_pin"), now=now_ts),
         "circuit_breaker": get_circuit_breaker_status(ctx["work_state"], now=now_ts),
@@ -373,11 +409,14 @@ def format_status_table(payload):
             "Pin    : %s (remaining=%s, source=%s)"
             % (mp.get("email"), format_duration_short(mp.get("remaining_seconds") or 0), mp.get("source") or "?")
         )
-    lines.append("%-28s  %-6s  %-6s  %-6s  %-9s  %s" % ("ACCOUNT", "EFF", "5H", "WEEK", "STAGE", "FLAGS"))
-    lines.append("-" * 78)
+    lines.append("%-28s  %-6s  %-6s  %-6s  %-8s  %-8s  %-9s  %s" % ("ACCOUNT", "EFF", "5H", "WEEK", "WK_RST", "5H_RST", "STAGE", "FLAGS"))
+    lines.append("-" * 98)
     for row in payload.get("accounts") or []:
         def _fmt_p(v):
             return "-" if v is None else ("%.0f%%" % float(v))
+
+        def _fmt_rst(v):
+            return v if v else "-"
 
         flags = []
         if row.get("is_active"):
@@ -395,12 +434,14 @@ def format_status_table(payload):
         elif row.get("dual_model_status") and row.get("dual_model_status") not in ("verified_dual_ok", "gate_disabled"):
             flags.append("GATE:" + str(row.get("dual_model_status")).upper())
         lines.append(
-            "%-28s  %-6s  %-6s  %-6s  %-9s  %s"
+            "%-28s  %-6s  %-6s  %-6s  %-8s  %-8s  %-9s  %s"
             % (
                 row.get("email") or "?",
                 _fmt_p(row.get("effective_pct")),
                 _fmt_p(row.get("five_h_pct")),
                 _fmt_p(row.get("weekly_pct")),
+                _fmt_rst(row.get("weekly_reset_in")),
+                _fmt_rst(row.get("five_h_reset_in")),
                 row.get("stage_label") or row.get("tier_label") or "-",
                 ",".join(flags) if flags else "OK",
             )
@@ -410,13 +451,15 @@ def format_status_table(payload):
 
 def probe_model_quota(model_name, args=None, state=None, now=None):
     """Build a strictly read-only, secret-free model quota probe (pool-quota-v1)."""
+    pol = get_effective_policy()
     resolved_group = resolve_model_group(model_name)
-    threshold = float(getattr(args, "threshold", 0.15)) if args is not None else 0.15
+    raw_threshold = getattr(args, "threshold", None) if args is not None else None
+    threshold = float(pol["threshold"] if raw_threshold is None else raw_threshold)
     cli_only = bool(getattr(args, "cli_only", False)) if args is not None else False
-    stair_thresholds = (
-        getattr(args, "stair_thresholds", "0.20,0.10,0.05,0.00") if args is not None else "0.20,0.10,0.05,0.00"
-    )
-    burn_s = int(getattr(args, "burn_through_seconds", STAIR_BURN_THROUGH_SECONDS)) if args is not None else STAIR_BURN_THROUGH_SECONDS
+    raw_stairs = getattr(args, "stair_thresholds", None) if args is not None else None
+    stair_thresholds = pol["stair_thresholds"] if raw_stairs is None else raw_stairs
+    raw_burn = getattr(args, "burn_through_seconds", None) if args is not None else None
+    burn_s = int(pol["burn_through_seconds"] if raw_burn is None else raw_burn)
 
     ctx = _load_readonly_pool_context(
         group=resolved_group,
@@ -630,15 +673,23 @@ def _print_check(status):
                 marks.append("隔离%ds(%s)" % (q_s, format_duration_short(q_s) or ("%ds" % q_s)))
                 if row.get("below_threshold") and (row.get("reset_left_s") or 0) > q_s:
                     marks.append("待重置%s(%ds)" % (row.get("reset_left_human"), row["reset_left_s"]))
-            elif stair_enabled and row.get("bottleneck_reset_left_human"):
-                win_tag = row.get("bottleneck_window") or ""
-                win_prefix = "wk" if win_tag == "weekly" else (win_tag or "rst")
-                marks.append("%s剩%s" % (win_prefix, row["bottleneck_reset_left_human"]))
             elif row.get("below_threshold"):
                 if row.get("reset_left_s"):
                     marks.append("待重置%s(%ds)" % (row.get("reset_left_human"), row["reset_left_s"]))
                 else:
                     marks.append("低于阈值(待刷新)")
+            wk_h = row.get("weekly_reset_left_human") or ""
+            w5h_h = row.get("w5h_reset_left_human") or ""
+            if wk_h:
+                marks.append("wk剩%s" % wk_h)
+            if w5h_h:
+                marks.append("5h剩%s" % w5h_h)
+            elif stair_enabled and not row.get("quarantine_left_s") and row.get("bottleneck_reset_left_human") and row.get("bottleneck_window") in ("5h", "model"):
+                marks.append("%s剩%s" % (row["bottleneck_window"], row["bottleneck_reset_left_human"]))
+            elif not wk_h and stair_enabled and not row.get("quarantine_left_s") and row.get("bottleneck_reset_left_human"):
+                win_tag = row.get("bottleneck_window") or ""
+                win_prefix = "wk" if win_tag == "weekly" else (win_tag or "rst")
+                marks.append("%s剩%s" % (win_prefix, row["bottleneck_reset_left_human"]))
             tag = ("  ← " + "/".join(marks)) if marks else ""
             print(
                 "  %-28s w5h=%-7s mod=%-7s eff=%-7s%s"

@@ -8,6 +8,7 @@ import time
 
 from .config import (
     DEFAULT_QUARANTINE_SECONDS,
+    MAX_QUARANTINE_SECONDS,
     MIN_QUARANTINE_SECONDS,
     SAFE_TARGET_FLOOR,
     STAIR_BURN_THROUGH_SECONDS,
@@ -315,6 +316,7 @@ def _unknown_score(tier_incompatible=False):
         "weekly_5h": None,
         "w5h_frac": None,
         "w5h_reset_ts": None,
+        "w5h_reset_left_s": 0,
         "weekly_frac": None,
         "weekly_reset_ts": None,
         "weekly_reset_left_s": 0,
@@ -423,7 +425,13 @@ def quota_score(acct, now=None, group="gemini", threshold=0.15):
     projected_reset = bool(bucket_projected or model_projected)
 
     w5h_frac = min(w5h_vals) if w5h_vals else None
-    w5h_reset_ts = min(w5h_resets_future) if w5h_resets_future else (max(w5h_resets_all) if w5h_resets_all else None)
+    w5h_future_reset_ts = min(w5h_resets_future) if w5h_resets_future else None
+    w5h_reset_ts = w5h_future_reset_ts if w5h_future_reset_ts is not None else (max(w5h_resets_all) if w5h_resets_all else None)
+    w5h_reset_left_s = (
+        max(0, int(w5h_future_reset_ts - now))
+        if (w5h_future_reset_ts is not None and w5h_future_reset_ts > now)
+        else 0
+    )
     weekly_frac = min(weekly_vals) if weekly_vals else None
     weekly_reset_ts = max(weekly_resets) if weekly_resets else None
     weekly_future_reset_ts = max(weekly_resets_future) if weekly_resets_future else None
@@ -520,6 +528,7 @@ def quota_score(acct, now=None, group="gemini", threshold=0.15):
         "weekly_5h": weekly_5h,
         "w5h_frac": w5h_frac,
         "w5h_reset_ts": w5h_reset_ts,
+        "w5h_reset_left_s": w5h_reset_left_s,
         "weekly_frac": weekly_frac,
         "weekly_reset_ts": weekly_reset_ts,
         "weekly_reset_left_s": weekly_reset_left_s,
@@ -578,7 +587,50 @@ def prune_cooldowns(state, now=None):
     return alive
 
 
-def set_account_cooldown(state, email, until_ts, reason, now=None, group=None):
+def cooldown_meta_from_score(score, is_429=False):
+    """Extract optional lock-time snapshot context to prevent stale/lagging unlocks."""
+    if not isinstance(score, dict) or not score.get("known"):
+        return {"pending_window_confirm": True} if is_429 else None
+    wk_frac = score.get("weekly_frac")
+    w5h_frac = score.get("w5h_frac")
+    mod_frac = score.get("models_min_frac")
+    if wk_frac is not None and wk_frac <= 0.0:
+        bottleneck = "weekly"
+    elif w5h_frac is not None and w5h_frac <= 0.0:
+        bottleneck = "5h"
+    elif mod_frac is not None and mod_frac <= 0.0:
+        bottleneck = "model"
+    else:
+        bn = score.get("bottleneck_window")
+        if bn == "weekly" and wk_frac is not None and wk_frac > 0.05:
+            bottleneck = None
+        else:
+            bottleneck = bn
+    meta = {}
+    if score.get("effective_frac") is not None:
+        meta["locked_eff"] = round(float(score["effective_frac"]), 4)
+    if wk_frac is not None:
+        meta["locked_weekly_frac"] = round(float(wk_frac), 4)
+    if w5h_frac is not None:
+        meta["locked_w5h_frac"] = round(float(w5h_frac), 4)
+    if score.get("weekly_reset_ts") is not None:
+        meta["locked_weekly_reset_ts"] = int(score["weekly_reset_ts"])
+    if score.get("w5h_reset_ts") is not None:
+        meta["locked_w5h_reset_ts"] = int(score["w5h_reset_ts"])
+    if bottleneck:
+        meta["locked_bottleneck"] = str(bottleneck)
+    if is_429:
+        snapshot_not_zero = bool(
+            (wk_frac is None or float(wk_frac) > 0.0)
+            and (w5h_frac is None or float(w5h_frac) > 0.0)
+            and (mod_frac is None or float(mod_frac) > 0.0)
+        )
+        if snapshot_not_zero:
+            meta["pending_window_confirm"] = True
+    return meta or None
+
+
+def set_account_cooldown(state, email, until_ts, reason, now=None, group=None, meta=None):
     if not email:
         return
     now = now if now is not None else time.time()
@@ -586,17 +638,41 @@ def set_account_cooldown(state, email, until_ts, reason, now=None, group=None):
     key = email.strip().lower()
     prev = cds.get(key) or {}
     norm_g = normalize_group(group) if group is not None else None
+    clean_meta = {k: v for k, v in meta.items() if v is not None} if isinstance(meta, dict) else {}
     if norm_g and norm_g != "all":
         groups = dict(prev.get("groups") or {})
         prev_g = groups.get(norm_g) or {}
-        until = max(int(until_ts), int(prev_g.get("until") or 0))
-        groups[norm_g] = {"until": until, "reason": str(reason), "set_at": int(now)}
+        prev_until = int(prev_g.get("until") or 0)
+        new_until = int(until_ts)
+        until = max(new_until, prev_until)
+        g_entry = {"until": until, "reason": str(reason), "set_at": int(now)}
+        if new_until >= prev_until and clean_meta:
+            g_entry.update(clean_meta)
+        else:
+            for k, v in prev_g.items():
+                if k not in ("until", "reason", "set_at"):
+                    g_entry[k] = v
+            if clean_meta:
+                for k, v in clean_meta.items():
+                    g_entry.setdefault(k, v)
+        groups[norm_g] = g_entry
         entry = dict(prev)
         entry["groups"] = groups
         cds[key] = entry
         return
-    until = max(int(until_ts), int(prev.get("until") or 0))
+    prev_until = int(prev.get("until") or 0)
+    new_until = int(until_ts)
+    until = max(new_until, prev_until)
     entry = {"until": until, "reason": str(reason), "set_at": int(now)}
+    if new_until >= prev_until and clean_meta:
+        entry.update(clean_meta)
+    else:
+        for k, v in prev.items():
+            if k not in ("until", "reason", "set_at", "groups"):
+                entry[k] = v
+        if clean_meta:
+            for k, v in clean_meta.items():
+                entry.setdefault(k, v)
     if isinstance(prev.get("groups"), dict) and prev["groups"]:
         entry["groups"] = dict(prev["groups"])
     cds[key] = entry
@@ -786,12 +862,78 @@ def reconcile_cooldowns(state, accounts_by_email, group, threshold, now=None, to
                 healed.append((em_low, "migrated_to_%s" % other_g))
                 continue
 
-        # Case B: heal stale/misattributed long lock or legacy threshold long lock in stair mode.
+        # Case B: calibrate pending/under-locked 429 windows OR heal stale/misattributed long locks.
         entry = info if is_legacy else (info.get("groups") or {}).get(norm_group)
         if isinstance(entry, dict) and (entry.get("until") or 0) > now:
             reason = str(entry.get("reason") or "")
             set_at = int(entry.get("set_at") or 0)
             until = int(entry.get("until") or 0)
+            is_429_reason = (
+                ("429" in reason)
+                or reason in ("quota_error_429", "quota_error_429_stale_acp", "quota_429", "log_429")
+            )
+            # Phase 2: follow-up fresh snapshot confirms exact depleted window for active 429 locks.
+            if (
+                is_429_reason
+                and target_score.get("known")
+                and (not target_score.get("stale"))
+                and (not target_score.get("projected_reset"))
+                and float(target_score.get("newest_observed_ts") or 0) > set_at
+            ):
+                cal_wk_frac = target_score.get("weekly_frac")
+                cal_wk_rts = target_score.get("weekly_reset_ts")
+                cal_w5h_frac = target_score.get("w5h_frac")
+                cal_w5h_rts = target_score.get("w5h_reset_ts")
+                cal_mod_min = target_score.get("models_min_frac")
+                cal_bn_rts = target_score.get("bottleneck_reset_ts") or target_score.get("reset_ts")
+                pending = bool(entry.get("pending_window_confirm"))
+                min_until = int(now + MIN_QUARANTINE_SECONDS)
+                max_until = int(now + MAX_QUARANTINE_SECONDS)
+
+                if cal_wk_frac is not None and float(cal_wk_frac) <= 0.0 and cal_wk_rts and cal_wk_rts > now:
+                    target_until = min(max_until, max(min_until, int(cal_wk_rts)))
+                    if pending or target_until > (until + 5):
+                        entry["until"] = max(until, target_until)
+                        entry["locked_weekly_frac"] = 0.0
+                        entry["locked_eff"] = 0.0
+                        entry["locked_bottleneck"] = "weekly"
+                        entry["locked_weekly_reset_ts"] = int(cal_wk_rts)
+                        entry["pending_window_confirm"] = False
+                        healed.append((em_low, "calibrated_weekly_%s" % norm_group))
+                        continue
+                elif (
+                    pending
+                    and cal_w5h_frac is not None
+                    and float(cal_w5h_frac) <= 0.0
+                    and (cal_wk_frac is None or float(cal_wk_frac) > 0.0)
+                    and cal_w5h_rts
+                    and cal_w5h_rts > now
+                ):
+                    target_until = min(max_until, max(min_until, int(cal_w5h_rts)))
+                    entry["until"] = target_until
+                    entry["locked_eff"] = 0.0
+                    entry["locked_bottleneck"] = "5h"
+                    entry["locked_w5h_reset_ts"] = int(cal_w5h_rts)
+                    if cal_wk_frac is not None:
+                        entry["locked_weekly_frac"] = round(float(cal_wk_frac), 4)
+                    entry["pending_window_confirm"] = False
+                    healed.append((em_low, "calibrated_5h_%s" % norm_group))
+                    continue
+                elif (
+                    pending
+                    and cal_mod_min is not None
+                    and float(cal_mod_min) <= 0.0
+                    and cal_bn_rts
+                    and cal_bn_rts > now
+                ):
+                    target_until = min(max_until, max(min_until, int(cal_bn_rts)))
+                    entry["until"] = target_until
+                    entry["locked_eff"] = 0.0
+                    entry["locked_bottleneck"] = "model"
+                    entry["pending_window_confirm"] = False
+                    healed.append((em_low, "calibrated_model_%s" % norm_group))
+                    continue
+
             is_legacy_threshold_stair_heal = bool(
                 stair_active
                 and reason in ("threshold_idle", "threshold_max_wait", "threshold_urgent", "threshold_cli")
@@ -810,6 +952,61 @@ def reconcile_cooldowns(state, accounts_by_email, group, threshold, now=None, to
                 and target_score.get("has_weekly_bucket")
                 and float(target_score.get("newest_observed_ts") or 0) > (set_at + 60)
             )
+            if is_legacy_threshold_stair_heal or is_stale_long_lock_heal:
+                locked_eff = entry.get("locked_eff")
+                locked_wk_frac = entry.get("locked_weekly_frac")
+                locked_wk_rts = entry.get("locked_weekly_reset_ts")
+                locked_w5h_rts = entry.get("locked_w5h_reset_ts")
+                locked_bn = entry.get("locked_bottleneck")
+                cur_eff = target_score.get("effective_frac")
+                cur_wk_frac = target_score.get("weekly_frac")
+                cur_wk_rts = target_score.get("weekly_reset_ts")
+                cur_w5h_rts = target_score.get("w5h_reset_ts")
+                cur_models_min = target_score.get("models_min_frac")
+                models_ok = (cur_models_min is None) or (cur_models_min > 0.0)
+
+                wk_reset_advanced = bool(
+                    locked_wk_rts is not None
+                    and cur_wk_rts is not None
+                    and (float(cur_wk_rts) - float(locked_wk_rts)) > STAIR_RECOVERY_RESET_ADVANCE_SECONDS
+                )
+                w5h_reset_advanced = bool(
+                    locked_w5h_rts is not None
+                    and cur_w5h_rts is not None
+                    and (float(cur_w5h_rts) - float(locked_w5h_rts)) > STAIR_RECOVERY_RESET_ADVANCE_SECONDS
+                )
+                any_reset_advanced = wk_reset_advanced or w5h_reset_advanced
+                low_to_healthy_rebound = bool(
+                    locked_eff is not None
+                    and float(locked_eff) <= 0.05
+                    and cur_eff is not None
+                    and float(cur_eff) > 0.20
+                    and models_ok
+                )
+
+                is_weekly_lock = bool(
+                    (locked_wk_frac is not None and float(locked_wk_frac) <= 0.0)
+                    or (locked_bn == "weekly" and (locked_wk_frac is None or float(locked_wk_frac) <= 0.05))
+                )
+                if is_weekly_lock:
+                    weekly_still_locked = bool(
+                        (cur_wk_frac is not None and float(cur_wk_frac) <= 0.0)
+                        or (
+                            not wk_reset_advanced
+                            and (locked_wk_rts is None or float(locked_wk_rts) > now)
+                        )
+                    )
+                    if weekly_still_locked:
+                        is_legacy_threshold_stair_heal = False
+                        is_stale_long_lock_heal = False
+
+                if is_429_reason and is_stale_long_lock_heal:
+                    has_429_meta = any(
+                        v is not None for v in (locked_eff, locked_wk_rts, locked_w5h_rts)
+                    )
+                    if has_429_meta and (not any_reset_advanced) and (not low_to_healthy_rebound):
+                        is_stale_long_lock_heal = False
+
             if is_legacy_threshold_stair_heal or is_stale_long_lock_heal:
                 if is_legacy:
                     cds.pop(em_low, None)
@@ -832,14 +1029,33 @@ def _is_consuming_quota(score):
     return False
 
 
+def _w5h_priority_key(score):
+    """Return (w5h_band, w5h_reset_left_s) prioritizing fastest-resetting 5h quota.
+
+    band 0: known, non-projected, future 5h reset > 0 (or model/5h bottleneck reset > 0)
+            -> sort by w5h_reset_left_s ascending.
+    band 1: known, non-projected, no future 5h reset -> 10**12.
+    band 2: unknown or projected_reset -> 10**12.
+    """
+    if not score or not score.get("known") or score.get("projected_reset"):
+        return (2, 10**12)
+    w5_left = int(score.get("w5h_reset_left_s") or 0)
+    if w5_left <= 0 and score.get("bottleneck_window") in ("5h", "model"):
+        w5_left = int(score.get("bottleneck_reset_left_s") or 0)
+    if w5_left > 0:
+        return (0, w5_left)
+    return (1, 10**12)
+
+
 def _weekly_priority_key(score):
     """Return (band, reset_left_s) prioritizing fastest-resetting Gemini weekly quota.
 
     band 0: has weekly bucket (non-projected, whether 100% or < 100%) with a future
             weekly_reset_left_s > 0 -> sort by weekly_reset_left_s ascending so
             soon-to-reset weekly quota is used before it expires.
-    band 1: no weekly bucket (or no future weekly reset), fallback to consuming
-            5h/model window -> sort by bottleneck_reset_left_s ascending.
+    band 1: no future weekly reset (no weekly bucket or weekly reset already expired),
+            fallback to consuming 5h/model window -> prefer w5h_reset_left_s, else
+            bottleneck_reset_left_s / reset_left_s ascending.
     band 2: unknown, projected_reset, or no future weekly/consuming reset -> 10**12.
     """
     if not score or not score.get("known") or score.get("projected_reset"):
@@ -852,10 +1068,124 @@ def _weekly_priority_key(score):
         and wk_left > 0
     ):
         return (0, wk_left)
-    bn_left = int(score.get("bottleneck_reset_left_s") or score.get("reset_left_s") or 0)
-    if _is_consuming_quota(score) and bn_left > 0:
-        return (1, bn_left)
+    if _is_consuming_quota(score):
+        w5_left = int(score.get("w5h_reset_left_s") or 0)
+        fallback_left = w5_left if w5_left > 0 else int(score.get("bottleneck_reset_left_s") or score.get("reset_left_s") or 0)
+        if fallback_left > 0:
+            return (1, fallback_left)
     return (2, 10**12)
+
+
+def _is_reset_waiting_score(score, threshold):
+    return bool(
+        score.get("known")
+        and not _above_threshold(score.get("effective_frac"), threshold)
+        and (score.get("reset_left_s") or 0) > 0
+    )
+
+
+def _pick_healthy_rank_key(item, threshold, norm_group, cds, now):
+    acct, s = item
+    q_left = quarantine_left(cds, acct.get("email"), now, group=norm_group)
+    quarantined = 1 if (q_left > 0 or _is_reset_waiting_score(s, threshold)) else 0
+    if not s["known"]:
+        if norm_group == "gemini":
+            return (quarantined, 2, 1, 1, 2, 10**12, 2, 10**12, 1, 0.0, 0.0, 0)
+        return (quarantined, 2, 1, 1, 1, 0.0, 0.0, 0)
+    below = 0 if _above_threshold(s["effective_frac"], threshold) else 1
+    fresh = 0 if not s["stale"] else 1
+    projected = 1 if s.get("projected_reset") else 0
+    active_weekly_rank = 0 if (below == 0 and s.get("active_weekly_ready")) else 1
+    eff = s["effective_frac"] if s["effective_frac"] is not None else 0.0
+    w5 = s["weekly_5h"] if s["weekly_5h"] is not None else 0.0
+    r_left = int(s.get("reset_left_s") or 0)
+    if norm_group == "gemini":
+        if below == 0:
+            prio_band, imminent_key = _weekly_priority_key(s)
+            w5h_band, w5h_left = _w5h_priority_key(s)
+        else:
+            prio_band, imminent_key = 2, 10**12
+            w5h_band, w5h_left = 2, 10**12
+        return (quarantined, below, fresh, projected, prio_band, imminent_key, w5h_band, w5h_left, active_weekly_rank, -eff, -w5, r_left)
+    return (quarantined, below, fresh, projected, active_weekly_rank, -eff, -w5, r_left)
+
+
+def _stair_rank_key(item):
+    _acct, s = item
+    fresh = 0 if not s["stale"] else 1
+    projected = 1 if s.get("projected_reset") else 0
+    prio_band, imminent_key = _weekly_priority_key(s)
+    w5h_band, w5h_left = _w5h_priority_key(s)
+    active_weekly_rank = 0 if s.get("active_weekly_ready") else 1
+    eff = s["effective_frac"] if s["effective_frac"] is not None else 0.0
+    w5 = s["weekly_5h"] if s["weekly_5h"] is not None else 0.0
+    return (fresh, projected, prio_band, imminent_key, w5h_band, w5h_left, active_weekly_rank, -eff, -w5)
+
+
+def _is_eligible_for_tier(acct, s, tier_floor, group, cds, now, gate_enabled=False, ent_state=None):
+    em = (acct.get("email") or "").lower()
+    if gate_enabled and not is_account_entitlement_eligible(ent_state, acct, now=now)[0]:
+        return False
+    if quarantine_left(cds, em, now, group=group) > 0:
+        return False
+    if not s.get("known"):
+        return False
+    eff = s.get("effective_frac")
+    mod_min = s.get("models_min_frac")
+    # 安全下限：T0% 阶梯允许只比 0% 高一点点的号成为目标，会切进“将死号”后干等重置。
+    hard_floor = max(float(tier_floor), float(SAFE_TARGET_FLOOR))
+    if eff is None or eff <= hard_floor + 1e-12:
+        return False
+    if mod_min is not None and mod_min <= 0.0:
+        return False
+    return True
+
+
+def sort_pool_table(
+    table,
+    threshold=0.15,
+    group="gemini",
+    cooldowns=None,
+    now=None,
+    stairs=None,
+    state=None,
+    gate_enabled=None,
+):
+    """Return a new (acct, score) list sorted in exact switch priority order (read-only, no rows dropped)."""
+    now = now if now is not None else time.time()
+    cds = cooldowns if isinstance(cooldowns, dict) else {}
+    norm_group = normalize_group(group)
+    if gate_enabled is None:
+        use_gate = bool(is_dual_model_gate_enabled() and isinstance(state, dict))
+    else:
+        use_gate = bool(gate_enabled)
+    ent_state = state if isinstance(state, dict) else None
+    if stairs:
+        min_floor = float(stairs[-1])
+
+        def _stair_table_key(item):
+            acct, s = item
+            unusable_rank = 0 if usable(acct) else 1
+            em = (acct.get("email") or "").lower()
+            q_left = quarantine_left(cds, em, now, group=norm_group)
+            quarantined = 1 if q_left > 0 else 0
+            if not s.get("known"):
+                return (unusable_rank, quarantined, 1, 1, 1, 2, 10**12, 2, 10**12, 1, 0.0, 0.0)
+            elig_floor = (
+                0
+                if _is_eligible_for_tier(acct, s, min_floor, norm_group, cds, now, gate_enabled=use_gate, ent_state=ent_state)
+                else 1
+            )
+            return (unusable_rank, quarantined, elig_floor) + _stair_rank_key(item)
+
+        return sorted(table, key=_stair_table_key)
+
+    def _plain_table_key(item):
+        acct, _s = item
+        unusable_rank = 0 if usable(acct) else 1
+        return (unusable_rank,) + _pick_healthy_rank_key(item, threshold, norm_group, cds, now)
+
+    return sorted(table, key=_plain_table_key)
 
 
 def pick_healthy(threshold, exclude_email=None, now=None, group="gemini", cooldowns=None, allow_fallback=False, state=None):
@@ -863,7 +1193,8 @@ def pick_healthy(threshold, exclude_email=None, now=None, group="gemini", cooldo
     cds = cooldowns if isinstance(cooldowns, dict) else {}
     excl = (exclude_email or "").strip().lower()
     norm_group = normalize_group(group)
-    safe_floor = max(float(threshold or 0.0), float(SAFE_TARGET_FLOOR))
+    thresh_val = 0.0 if threshold is None else max(0.0, float(threshold))
+    safe_floor = 0.0 if thresh_val <= 0.0 else max(thresh_val, float(SAFE_TARGET_FLOOR))
     gate_enabled = is_dual_model_gate_enabled()
     ent_state = state if isinstance(state, dict) else (load_state() if gate_enabled else None)
     table = []
@@ -874,36 +1205,9 @@ def pick_healthy(threshold, exclude_email=None, now=None, group="gemini", cooldo
         table.append((acct, score))
 
     def _is_reset_waiting(s):
-        return bool(
-            s.get("known")
-            and not _above_threshold(s.get("effective_frac"), threshold)
-            and (s.get("reset_left_s") or 0) > 0
-        )
+        return _is_reset_waiting_score(s, threshold)
 
-    def rank(item):
-        acct, s = item
-        q_left = quarantine_left(cds, acct.get("email"), now, group=group)
-        quarantined = 1 if (q_left > 0 or _is_reset_waiting(s)) else 0
-        if not s["known"]:
-            if norm_group == "gemini":
-                return (quarantined, 2, 1, 1, 2, 10**12, 1, 0.0, 0.0, 0)
-            return (quarantined, 2, 1, 1, 1, 0.0, 0.0, 0)
-        below = 0 if _above_threshold(s["effective_frac"], threshold) else 1
-        fresh = 0 if not s["stale"] else 1
-        projected = 1 if s.get("projected_reset") else 0
-        active_weekly_rank = 0 if (below == 0 and s.get("active_weekly_ready")) else 1
-        eff = s["effective_frac"] if s["effective_frac"] is not None else 0.0
-        w5 = s["weekly_5h"] if s["weekly_5h"] is not None else 0.0
-        r_left = int(s.get("reset_left_s") or 0)
-        if norm_group == "gemini":
-            if below == 0:
-                prio_band, imminent_key = _weekly_priority_key(s)
-            else:
-                prio_band, imminent_key = 2, 10**12
-            return (quarantined, below, fresh, projected, prio_band, imminent_key, active_weekly_rank, -eff, -w5, r_left)
-        return (quarantined, below, fresh, projected, active_weekly_rank, -eff, -w5, r_left)
-
-    table.sort(key=rank)
+    table.sort(key=lambda item: _pick_healthy_rank_key(item, threshold, norm_group, cds, now))
     for acct, s in table:
         em = (acct.get("email") or "").lower()
         if excl and em == excl:
@@ -912,7 +1216,8 @@ def pick_healthy(threshold, exclude_email=None, now=None, group="gemini", cooldo
             continue
         if quarantine_left(cds, em, now, group=group) > 0:
             continue
-        if s["known"] and _above_threshold(s["effective_frac"], safe_floor):
+        mod_min = s.get("models_min_frac")
+        if s["known"] and _above_threshold(s["effective_frac"], safe_floor) and (mod_min is None or mod_min > 0.0):
             return acct, s, table
 
     if allow_fallback:
@@ -1232,32 +1537,10 @@ def pick_healthy_stair(
         table.append((acct, score))
 
     def _eligible_for_tier(acct, s, tier_floor):
-        em = (acct.get("email") or "").lower()
-        if gate_enabled and not is_account_entitlement_eligible(ent_state, acct, now=now)[0]:
-            return False
-        if quarantine_left(cds, em, now, group=group) > 0:
-            return False
-        if not s.get("known"):
-            return False
-        eff = s.get("effective_frac")
-        mod_min = s.get("models_min_frac")
-        # 安全下限：T0% 阶梯允许只比 0% 高一点点的号成为目标，会切进“将死号”后干等重置。
-        hard_floor = max(float(tier_floor), float(SAFE_TARGET_FLOOR))
-        if eff is None or eff <= hard_floor + 1e-12:
-            return False
-        if mod_min is not None and mod_min <= 0.0:
-            return False
-        return True
+        return _is_eligible_for_tier(acct, s, tier_floor, group, cds, now, gate_enabled=gate_enabled, ent_state=ent_state)
 
     def _stair_rank(item, _tier_floor=None):
-        _acct, s = item
-        fresh = 0 if not s["stale"] else 1
-        projected = 1 if s.get("projected_reset") else 0
-        prio_band, imminent_key = _weekly_priority_key(s)
-        active_weekly_rank = 0 if s.get("active_weekly_ready") else 1
-        eff = s["effective_frac"] if s["effective_frac"] is not None else 0.0
-        w5 = s["weekly_5h"] if s["weekly_5h"] is not None else 0.0
-        return (fresh, projected, prio_band, imminent_key, active_weekly_rank, -eff, -w5)
+        return _stair_rank_key(item)
 
     def _table_rank(item):
         acct, s = item
@@ -1265,7 +1548,7 @@ def pick_healthy_stair(
         q_left = quarantine_left(cds, em, now, group=group)
         quarantined = 1 if q_left > 0 else 0
         if not s.get("known"):
-            return (quarantined, 1, 1, 1, 2, 10**12, 1, 0.0, 0.0)
+            return (quarantined, 1, 1, 1, 2, 10**12, 2, 10**12, 1, 0.0, 0.0)
         elig_floor = 0 if _eligible_for_tier(acct, s, min_floor) else 1
         return (quarantined, elig_floor) + _stair_rank(item)
 
@@ -1348,6 +1631,7 @@ def describe_table(
         r_left = int(s.get("reset_left_s") or 0)
         bn_left = int(s.get("bottleneck_reset_left_s") or 0)
         wk_left = int(s.get("weekly_reset_left_s") or 0)
+        w5h_left = int(s.get("w5h_reset_left_s") or 0)
         stair_extra = None
         if stairs:
             eff = s.get("effective_frac")
@@ -1388,6 +1672,8 @@ def describe_table(
             "reset_left_human": format_duration_short(r_left) if r_left > 0 else "",
             "weekly_reset_left_s": wk_left,
             "weekly_reset_left_human": format_duration_short(wk_left) if wk_left > 0 else "",
+            "w5h_reset_left_s": w5h_left,
+            "w5h_reset_left_human": format_duration_short(w5h_left) if w5h_left > 0 else "",
             "bottleneck_window": s.get("bottleneck_window"),
             "bottleneck_reset_ts": s.get("bottleneck_reset_ts"),
             "bottleneck_reset_left_s": bn_left,

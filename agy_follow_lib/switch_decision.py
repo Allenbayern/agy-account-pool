@@ -19,6 +19,7 @@ from .config import (
     STAIR_MIN_DELTA,
     WEEKLY_RESET_SWITCH_MIN_ADVANTAGE_SECONDS,
     acquire_lock,
+    get_effective_policy,
     is_account_allowed,
     load_state,
     log,
@@ -48,6 +49,7 @@ from .quota import (
     _weekly_priority_key,
     advance_gemini_stage,
     align_gemini_stage_on_enter,
+    cooldown_meta_from_score,
     describe_table,
     format_duration_short,
     format_tier_label,
@@ -312,19 +314,25 @@ def _run_jit_cli_decision_locked(
         )
     else:
         cur_floor = float(args.threshold)
-    cur_below = bool(cur_score["known"] and cur_eff is not None and cur_eff <= cur_floor)
-    cur_unusable = (
-        (cur_acct is None)
-        or (not usable(cur_acct))
-        or (bool(cli_email) and not is_account_allowed(cli_email))
-        or cur_gate_invalid
-    )
     cur_zero_depleted = bool(
         cur_score["known"]
         and (
             (cur_eff is not None and cur_eff <= 0.0)
             or (cur_models_min is not None and cur_models_min <= 0.0)
         )
+    )
+    cur_below = bool(
+        cur_score["known"]
+        and (
+            (cur_eff is not None and cur_eff <= cur_floor)
+            or ((not jit_stair_enabled) and cur_floor <= 0.0 and cur_zero_depleted)
+        )
+    )
+    cur_unusable = (
+        (cur_acct is None)
+        or (not usable(cur_acct))
+        or (bool(cli_email) and not is_account_allowed(cli_email))
+        or cur_gate_invalid
     )
     pin_info = state.get("manual_pin")
     pin_active = False
@@ -410,6 +418,17 @@ def _run_jit_cli_decision_locked(
                             now=now,
                         )
                     align_gemini_stage_on_enter(state, picked.get("email"), picked_score, jit_stairs, now=now)
+                elif cli_email and (cur_zero_depleted or cur_below) and (not cur_unusable):
+                    q_s = _quarantine_secs_from_score(cur_score, now)
+                    set_account_cooldown(
+                        state,
+                        cli_email,
+                        now + q_s,
+                        "jit_zero_depleted" if cur_zero_depleted else "jit_below_threshold",
+                        now=now,
+                        group=args.group,
+                        meta=cooldown_meta_from_score(cur_score),
+                    )
                 record_auto_switch(
                     state,
                     now=now,
@@ -769,7 +788,7 @@ def evaluate_pool_once(
                     if inf_g == norm_target_pre
                     else (quota_score(old_acct, now=now, group=inf_g, threshold=score_threshold) if old_acct else _empty_score())
                 )
-                q_s = _quarantine_secs_from_score(inf_sc, now, hit_reset_secs=sh.get("reset_secs"))
+                q_s = _quarantine_secs_from_score(inf_sc, now, hit_reset_secs=sh.get("reset_secs"), is_429=True)
                 if not dry_run:
                     set_account_cooldown(
                         work_state,
@@ -778,6 +797,7 @@ def evaluate_pool_once(
                         "quota_error_429_stale_acp",
                         now=now,
                         group=inf_g,
+                        meta=cooldown_meta_from_score(inf_sc, is_429=True),
                     )
                     if sh.get("acp_pid"):
                         mark_acp_immediate_pid(
@@ -968,6 +988,12 @@ def evaluate_pool_once(
                             break
                     if claude_unlock_q is not None:
                         if not dry_run:
+                            claude_unlock_acct = by_email.get((active_email or "").lower())
+                            claude_unlock_sc = (
+                                quota_score(claude_unlock_acct, now=now, group="claude", threshold=score_threshold)
+                                if claude_unlock_acct
+                                else None
+                            )
                             set_account_cooldown(
                                 work_state,
                                 active_email,
@@ -975,6 +1001,7 @@ def evaluate_pool_once(
                                 "quota_error_429",
                                 now=now,
                                 group="claude",
+                                meta=cooldown_meta_from_score(claude_unlock_sc, is_429=True),
                             )
                             log("MANUAL_PIN_CLEARED email=%s reason=claude_429" % active_email)
                         work_state.pop("manual_pin", None)
@@ -1197,7 +1224,7 @@ def evaluate_pool_once(
                     if inferred_group == norm_target
                     else (quota_score(aff_acct, now=now, group=inferred_group, threshold=score_threshold) if aff_acct else _empty_score())
                 )
-                q_secs = _quarantine_secs_from_score(inferred_score, now, hit_reset_secs=hit.get("reset_secs"))
+                q_secs = _quarantine_secs_from_score(inferred_score, now, hit_reset_secs=hit.get("reset_secs"), is_429=True)
                 if not dry_run and affected:
                     set_account_cooldown(
                         work_state,
@@ -1206,6 +1233,7 @@ def evaluate_pool_once(
                         "quota_error_429",
                         now=now,
                         group=inferred_group,
+                        meta=cooldown_meta_from_score(inferred_score, is_429=True),
                     )
 
                 if inferred_group != norm_target:
@@ -1338,7 +1366,14 @@ def evaluate_pool_once(
             a_eff = active_score.get("effective_frac")
             a_models_min = active_score.get("models_min_frac")
             effective_floor = float(active_stage["floor"]) if stair_enabled else float(args.threshold)
-            a_below = bool(active_score["known"] and a_eff is not None and a_eff <= effective_floor)
+            a_models_zero = bool(active_score["known"] and a_models_min is not None and a_models_min <= 0.0)
+            a_below = bool(
+                active_score["known"]
+                and (
+                    (a_eff is not None and a_eff <= effective_floor)
+                    or ((not stair_enabled) and effective_floor <= 0.0 and a_models_zero)
+                )
+            )
             active_tier_floor = None
             a_stair_upgrade = False
             if (
@@ -1357,11 +1392,18 @@ def evaluate_pool_once(
                 if float(pool_tier_floor) > active_tier_floor + 1e-12:
                     a_stair_upgrade = True
 
+            raw_wru = getattr(args, "weekly_reset_upgrade", None)
+            if raw_wru is None:
+                weekly_reset_upgrade_enabled = bool(get_effective_policy().get("weekly_reset_upgrade", False))
+            else:
+                weekly_reset_upgrade_enabled = bool(raw_wru)
+
             a_weekly_reset_upgrade = False
             wk_upgrade_candidate = None
             wk_upgrade_score = None
             if (
-                normalize_group(args.group) == "gemini"
+                weekly_reset_upgrade_enabled
+                and normalize_group(args.group) == "gemini"
                 and (not a_unusable)
                 and (not a_quarantined)
                 and (not a_below)
@@ -1462,7 +1504,8 @@ def evaluate_pool_once(
                                 or slower_reset_upgrade
                             ):
                                 if (
-                                    picked is not None
+                                    weekly_reset_upgrade_enabled
+                                    and picked is not None
                                     and normalize_group(args.group) == "gemini"
                                     and (not slower_reset_upgrade)
                                     and _has_meaningfully_shorter_weekly_reset(active_score, picked_score)
@@ -1473,13 +1516,14 @@ def evaluate_pool_once(
                                 else:
                                     picked = None
                     else:
+                        non_stair_urgent_floor = 0.0 if float(args.threshold) <= 0.0 else float(args.urgent_threshold)
                         urgent = (
                             a_unusable
                             or a_quarantined
                             or bool(
                                 active_score["known"]
                                 and (
-                                    (a_eff is not None and a_eff <= args.urgent_threshold)
+                                    (a_eff is not None and a_eff <= non_stair_urgent_floor)
                                     or (a_models_min is not None and a_models_min <= 0.0)
                                 )
                             )
@@ -1594,6 +1638,7 @@ def evaluate_pool_once(
                                         trigger,
                                         now=now,
                                         group=args.group,
+                                        meta=(None if is_stair_step else cooldown_meta_from_score(active_score)),
                                     )
                                 ok, _res = switch_desktop_and_cli(
                                     picked,
@@ -2229,11 +2274,12 @@ def _handle_rotate(args):
 
         # Branch 4: compute quarantine & execute switch
         q_arg = getattr(args, "quarantine_seconds", None)
+        cur_score_for_meta = None
         if q_arg is not None:
             quarantine_s = max(0, int(q_arg))
         elif rotate_reason == "quota_error":
-            cur_score = quota_score(cur_acct, now=now, group=args.group, threshold=args.threshold) if cur_acct else _empty_score()
-            quarantine_s = max(DEFAULT_QUARANTINE_SECONDS, _quarantine_secs_from_score(cur_score, now))
+            cur_score_for_meta = quota_score(cur_acct, now=now, group=args.group, threshold=args.threshold) if cur_acct else _empty_score()
+            quarantine_s = max(DEFAULT_QUARANTINE_SECONDS, _quarantine_secs_from_score(cur_score_for_meta, now))
         else:
             quarantine_s = MIN_QUARANTINE_SECONDS
 
@@ -2246,6 +2292,7 @@ def _handle_rotate(args):
                 trigger,
                 now=now,
                 group=cooldown_group,
+                meta=(cooldown_meta_from_score(cur_score_for_meta) if cur_score_for_meta is not None else None),
             )
 
         state.pop("manual_pin", None)

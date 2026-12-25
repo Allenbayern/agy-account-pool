@@ -43,8 +43,10 @@ def _empty_score_fallback():
         "weekly_5h": None,
         "w5h_frac": None,
         "w5h_reset_ts": None,
+        "w5h_reset_left_s": 0,
         "weekly_frac": None,
         "weekly_reset_ts": None,
+        "weekly_reset_left_s": 0,
         "models_min_frac": None,
         "effective_frac": None,
         "zero_models": [],
@@ -60,16 +62,54 @@ def _empty_score_fallback():
     }
 
 
-def _quarantine_secs_from_score(score, now, hit_reset_secs=None):
+def _quarantine_secs_from_score(score, now, hit_reset_secs=None, is_429=False):
     candidates = []
     if hit_reset_secs:
         try:
-            candidates.append(int(hit_reset_secs))
+            hr = int(hit_reset_secs)
+            if hr > 0:
+                candidates.append(hr)
         except (TypeError, ValueError):
             pass
-    rts = score.get("reset_ts") if isinstance(score, dict) else None
-    if rts and rts > now:
-        candidates.append(int(rts - now))
+    if isinstance(score, dict):
+        wk_frac = score.get("weekly_frac")
+        w5h_frac = score.get("w5h_frac")
+        mod_frac = score.get("models_min_frac")
+        wk_rts = score.get("weekly_reset_ts")
+        w5h_rts = score.get("w5h_reset_ts")
+        rts = score.get("reset_ts")
+        bn_rts = score.get("bottleneck_reset_ts")
+
+        if wk_frac is not None and wk_frac <= 0.0 and wk_rts and wk_rts > now:
+            candidates.append(int(wk_rts - now))
+        elif w5h_frac is not None and w5h_frac <= 0.0 and (wk_frac is None or wk_frac > 0.0):
+            if w5h_rts and w5h_rts > now:
+                candidates.append(int(w5h_rts - now))
+            if mod_frac is not None and mod_frac <= 0.0 and rts and rts > now:
+                candidates.append(int(rts - now))
+        elif mod_frac is not None and mod_frac <= 0.0:
+            if bn_rts and bn_rts > now:
+                candidates.append(int(bn_rts - now))
+            if rts and rts > now:
+                candidates.append(int(rts - now))
+        elif is_429 and not candidates:
+            # Phase 1: 429 without reset_after on a lagging (non-zero) snapshot -> pre-lock to best known reset window
+            if (
+                wk_frac is not None
+                and wk_frac <= 0.10
+                and (w5h_frac is None or wk_frac <= w5h_frac)
+                and wk_rts
+                and wk_rts > now
+            ):
+                candidates.append(int(wk_rts - now))
+            elif w5h_rts and w5h_rts > now:
+                candidates.append(int(w5h_rts - now))
+            elif bn_rts and bn_rts > now:
+                candidates.append(int(bn_rts - now))
+            elif rts and rts > now:
+                candidates.append(int(rts - now))
+        elif rts and rts > now:
+            candidates.append(int(rts - now))
     if candidates:
         return max(MIN_QUARANTINE_SECONDS, min(MAX_QUARANTINE_SECONDS, max(candidates)))
     return DEFAULT_QUARANTINE_SECONDS
@@ -260,7 +300,7 @@ def _hit_is_claude_for_pin(
         if aff_acct
         else _empty_score_fallback()
     )
-    q_secs = _quarantine_secs_from_score(claude_score, now, hit_reset_secs=hit.get("reset_secs"))
+    q_secs = _quarantine_secs_from_score(claude_score, now, hit_reset_secs=hit.get("reset_secs"), is_429=True)
     return True, q_secs
 
 

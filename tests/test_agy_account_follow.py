@@ -1155,8 +1155,10 @@ class TestAgyAccountPool(unittest.TestCase):
         self.assertIsNone(picked, "eff=0.4%% 的将死号不得成为阶梯切换目标")
         self.assertIsNone(tier)
 
+        # Part 2: 非阶梯吃干抹净模式 (threshold<=0.0) 准入统一 >0% (不卡 5% 安全下限)
         picked_nonstair, _, _ = quota.pick_healthy(0.0, now=now)
-        self.assertIsNone(picked_nonstair, "阈值传 0 时同样不得选中将死号")
+        self.assertIsNotNone(picked_nonstair, "非阶梯 threshold=0.0 时应准入 eff>0 且 models_min>0 的账号")
+        self.assertEqual(picked_nonstair["email"], "dying@example.com")
 
         # 边界 1：正好等于安全下限(5%)不算过线（必须严格高于），不得被选中
         exactly_floor = _acct_payload("id-4", "exactlyfloor@example.com", w5h=0.05, weekly=0.05, gem_pct=5, now=now)
@@ -1410,14 +1412,15 @@ class TestAgyAccountPool(unittest.TestCase):
         switcher.sync_cli_only(a1, no_reload=True, sync_cursor_flag=False, force=True)
         config.save_state({"gemini_stages": {"acct1@example.com": {"stage_idx": 1, "floor": 0.10, "reset_ts": now + 3600, "last_eff": 0.18, "updated_at": now}}})
 
-        # CLI defaults stair_thresholds to 0.20,0.10,0.05,0.00
+        # CLI defaults stair_thresholds to "off" (Part 2 burn-to-zero policy)
         ap = engine.build_parser()
-        self.assertEqual(ap.parse_args(["--check"]).stair_thresholds, "0.20,0.10,0.05,0.00")
+        self.assertEqual(ap.parse_args(["--check"]).stair_thresholds, "off")
+        self.assertEqual(ap.parse_args(["--check"]).threshold, 0.0)
         self.assertIsNone(quota.parse_stair_thresholds(ap.parse_args(["--check", "--stair-thresholds", "off"]).stair_thresholds, group="gemini"))
 
         buf_json = io.StringIO()
         with redirect_stdout(buf_json):
-            rc_j = engine.main(["--check", "--json"])
+            rc_j = engine.main(["--check", "--stair-thresholds", "0.20,0.10,0.05,0.00", "--json"])
         self.assertEqual(rc_j, 0)
         payload = json.loads(buf_json.getvalue().strip())
         self.assertTrue(payload["stair_enabled"])
@@ -1432,7 +1435,7 @@ class TestAgyAccountPool(unittest.TestCase):
 
         buf_txt = io.StringIO()
         with redirect_stdout(buf_txt):
-            engine.main(["--check"])
+            engine.main(["--check", "--stair-thresholds", "0.20,0.10,0.05,0.00"])
         txt = buf_txt.getvalue()
         self.assertIn("pool_tier=T20%", txt)
         self.assertIn("stage=T10%", txt)
@@ -2125,7 +2128,9 @@ class TestAgyAccountPool(unittest.TestCase):
         switcher.sync_cli_only(a_wk60, no_reload=True, sync_cursor_flag=False, force=True)
         buf = io.StringIO()
         with redirect_stdout(buf):
-            rc = engine.main(["--rotate", "--cli-only", "--group", "gemini", "--threshold", "0.20", "--no-notify", "--json"])
+            rc = engine.main(
+                ["--rotate", "--cli-only", "--group", "gemini", "--threshold", "0.20", "--stair-thresholds", "0.20,0.10,0.05,0.00", "--no-notify", "--json"]
+            )
         self.assertEqual(rc, 0)
         res = json.loads(buf.getvalue().strip())
         self.assertEqual(res["to_account"], "t5wkfast@example.com")
@@ -2288,8 +2293,8 @@ class TestAgyAccountPool(unittest.TestCase):
         self._write_custom_pool([a_nowk_full, a_nowk_used])
         self.assertEqual(quota.pick_healthy_stair(stairs, now=now)[0]["email"], "nowkused@example.com")
 
-        # 4) Proactive weekly_reset_upgrade switches healthy active (150.8h) -> healthy shorter-reset candidate (4.6h)
-        args_cli = self._args(cli_only=True, stair_thresholds="0.20,0.10,0.05,0.00")
+        # 4) Proactive weekly_reset_upgrade switches healthy active (150.8h) -> healthy shorter-reset candidate (4.6h) when explicitly enabled
+        args_cli = self._args(cli_only=True, stair_thresholds="0.20,0.10,0.05,0.00", weekly_reset_upgrade=True)
         self._write_custom_pool([a_used_150h, a_full_6h, a_full_4h], desktop_id="id-150h")
         switcher.sync_cli_only(a_used_150h, no_reload=True, sync_cursor_flag=False, force=True)
         state = {}
@@ -2343,7 +2348,7 @@ class TestAgyAccountPool(unittest.TestCase):
         self.assertEqual(st_l1["decision"], "circuit_breaker_l1_hold")
 
         # 9) Desktop busy defers non-urgent weekly_reset_upgrade when cli_only=False
-        args_desk = self._args(cli_only=False, stair_thresholds="0.20,0.10,0.05,0.00", idle_seconds=60, idle_max_wait=300)
+        args_desk = self._args(cli_only=False, stair_thresholds="0.20,0.10,0.05,0.00", weekly_reset_upgrade=True, idle_seconds=60, idle_max_wait=300)
         with patch.object(switch_decision, "is_desktop_busy", return_value=(True, "streaming")):
             st_busy = engine.evaluate_pool_once(args_desk, {"last_observed_desktop_email": "used150h@example.com"}, now=now, dry_run=False)
         self.assertEqual(st_busy["decision"], "deferred_busy")
@@ -2362,6 +2367,390 @@ class TestAgyAccountPool(unittest.TestCase):
         )
         self.assertEqual(st_fb["decision"], "weekly_reset_upgrade")
         self.assertEqual(st_fb["target_account"], "t5@example.com")
+
+    def test_48_weekly_then_5h_reset_priority_and_display_fields(self):
+        now = int(time.time())
+        stairs = (0.20, 0.10, 0.05, 0.00)
+
+        def _mk(aid, email, w5h, weekly, h5_off_s, wk_off_s, has_weekly=True, obs_ts=None):
+            a = _acct_payload(
+                aid,
+                email,
+                w5h=w5h,
+                weekly=weekly,
+                gem_pct=int(round(min(w5h, weekly) * 100)),
+                now=(now if obs_ts is None else obs_ts),
+            )
+            h5_iso = _dt.datetime.fromtimestamp(now + h5_off_s, tz=_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            if has_weekly:
+                wk_iso = _dt.datetime.fromtimestamp(now + wk_off_s, tz=_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                a["quota"]["quota_groups"][0]["buckets"][0]["reset_time"] = wk_iso
+                a["quota"]["quota_groups"][0]["buckets"][1]["reset_time"] = h5_iso
+            else:
+                a["quota"]["quota_groups"][0]["buckets"] = [
+                    b for b in a["quota"]["quota_groups"][0]["buckets"] if b.get("window") != "weekly"
+                ]
+                a["quota"]["quota_groups"][0]["buckets"][0]["reset_time"] = h5_iso
+            for m in a["quota"]["models"]:
+                if "gemini" in m["name"] and "argon" not in m["name"]:
+                    m["reset_time"] = h5_iso
+            return a
+
+        # 1) Weekly reset shorter wins over 5h reset shorter (weekly is priority 1)
+        a_wk_short = _mk("id-wks", "wkshort@example.com", 0.90, 0.90, 4 * 3600, 12 * 3600)
+        a_5h_short = _mk("id-5hs", "fivehshort@example.com", 0.90, 0.90, 1800, 5 * 86400)
+        self._write_custom_pool([a_5h_short, a_wk_short], desktop_id="id-5hs")
+        self.assertEqual(quota.pick_healthy_stair(stairs, now=now)[0]["email"], "wkshort@example.com")
+        self.assertEqual(quota.pick_healthy(0.15, now=now, group="gemini")[0]["email"], "wkshort@example.com")
+
+        # 2) Same weekly reset time -> shorter 5h refresh wins (stair, plain, and --rotate)
+        a_same_wk_5h_slow = _mk("id-sw-slow", "samewk_slow5h@example.com", 0.80, 0.80, 4 * 3600, 2 * 86400)
+        a_same_wk_5h_fast = _mk("id-sw-fast", "samewk_fast5h@example.com", 0.80, 0.80, 1800, 2 * 86400)
+        a_same_wk_5h_mid = _mk("id-sw-mid", "samewk_mid5h@example.com", 0.80, 0.80, 2 * 3600, 2 * 86400)
+        self._write_custom_pool([a_same_wk_5h_slow, a_same_wk_5h_mid, a_same_wk_5h_fast], desktop_id="id-sw-slow")
+        switcher.sync_cli_only(a_same_wk_5h_slow, no_reload=True, sync_cursor_flag=False, force=True)
+
+        p_stair, _, tbl_stair, _, _ = quota.pick_healthy_stair(stairs, now=now)
+        self.assertEqual(p_stair["email"], "samewk_fast5h@example.com")
+        self.assertEqual(
+            [a["email"] for a, _ in tbl_stair],
+            ["samewk_fast5h@example.com", "samewk_mid5h@example.com", "samewk_slow5h@example.com"],
+        )
+        p_plain, _, tbl_plain = quota.pick_healthy(0.15, now=now, group="gemini")
+        self.assertEqual(p_plain["email"], "samewk_fast5h@example.com")
+        self.assertEqual(
+            [a["email"] for a, _ in tbl_plain],
+            ["samewk_fast5h@example.com", "samewk_mid5h@example.com", "samewk_slow5h@example.com"],
+        )
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = engine.main(["--rotate", "--cli-only", "--group", "gemini", "--threshold", "0.20", "--no-notify", "--json"])
+        self.assertEqual(rc, 0)
+        rot = json.loads(buf.getvalue().strip())
+        self.assertEqual(rot["to_account"], "samewk_fast5h@example.com")
+
+        # 3) No future weekly reset (no weekly bucket OR wk_left == 0 just-expired) -> sort by 5h ascending
+        a_nowk_slow = _mk("id-nws", "nowk_slow@example.com", 0.70, 0.70, 3 * 3600, 0, has_weekly=False)
+        a_nowk_fast = _mk("id-nwf", "nowk_fast@example.com", 0.70, 0.70, 1200, 0, has_weekly=False)
+        a_expwk_mid = _mk("id-ewm", "expwk_mid@example.com", 0.70, 0.70, 2400, -30, has_weekly=True)
+        # Ensure expired weekly reset with grace window not elapsed yields wk_left == 0 and non-projected
+        self.assertEqual(quota.quota_score(a_expwk_mid, now=now, group="gemini", threshold=0.20)["weekly_reset_left_s"], 0)
+        self.assertFalse(quota.quota_score(a_expwk_mid, now=now, group="gemini", threshold=0.20)["projected_reset"])
+        self.assertEqual(quota._weekly_priority_key(quota.quota_score(a_expwk_mid, now=now, group="gemini", threshold=0.20))[0], 1)
+
+        self._write_custom_pool([a_nowk_slow, a_expwk_mid, a_nowk_fast], desktop_id="id-nws")
+        p_fb_stair, _, tbl_fb_stair, _, _ = quota.pick_healthy_stair(stairs, now=now)
+        self.assertEqual(p_fb_stair["email"], "nowk_fast@example.com")
+        self.assertEqual(
+            [a["email"] for a, _ in tbl_fb_stair],
+            ["nowk_fast@example.com", "expwk_mid@example.com", "nowk_slow@example.com"],
+        )
+        p_fb_plain, _, tbl_fb_plain = quota.pick_healthy(0.15, now=now, group="gemini")
+        self.assertEqual(p_fb_plain["email"], "nowk_fast@example.com")
+        self.assertEqual(
+            [a["email"] for a, _ in tbl_fb_plain],
+            ["nowk_fast@example.com", "expwk_mid@example.com", "nowk_slow@example.com"],
+        )
+
+        # Also untouched no-weekly / expired-weekly accounts fall through to _w5h_priority_key (band 2 weekly, band 0 5h)
+        a_expwk_full_slow = _mk("id-ewfs", "expwk_full_slow@example.com", 1.0, 1.0, 4 * 3600, -30, has_weekly=True)
+        a_nowk_full_fast = _mk("id-nwff", "nowk_full_fast@example.com", 1.0, 1.0, 1800, 0, has_weekly=False)
+        self._write_custom_pool([a_expwk_full_slow, a_nowk_full_fast], desktop_id="id-ewfs")
+        self.assertEqual(quota.pick_healthy_stair(stairs, now=now)[0]["email"], "nowk_full_fast@example.com")
+        self.assertEqual(quota.pick_healthy(0.15, now=now, group="gemini")[0]["email"], "nowk_full_fast@example.com")
+
+        # 4) describe_table outputs w5h_reset_left_s and w5h_reset_left_human alongside weekly fields
+        rows = quota.describe_table(tbl_stair, None, "samewk_slow5h@example.com", now=now, threshold=0.20, group="gemini", stairs=stairs)
+        self.assertEqual(rows[0]["email"], "samewk_fast5h@example.com")
+        self.assertEqual(rows[0]["w5h_reset_left_s"], 1800)
+        self.assertEqual(rows[0]["w5h_reset_left_human"], "30m")
+        self.assertEqual(rows[0]["weekly_reset_left_s"], 2 * 86400)
+        self.assertEqual(rows[0]["weekly_reset_left_human"], "2d")
+
+        # 5) _print_check displays both wk剩 and 5h剩 even when bottleneck is 5h
+        chk_buf = io.StringIO()
+        with redirect_stdout(chk_buf):
+            engine._print_check(
+                {
+                    "mode": "pool",
+                    "cli_only": True,
+                    "quota_group": "gemini",
+                    "stair_enabled": True,
+                    "stair_thresholds": stairs,
+                    "pool_tier": "T20%",
+                    "pool": [
+                        {
+                            "email": "both@example.com",
+                            "weekly_5h": 0.6,
+                            "models_min_frac": 0.6,
+                            "effective_frac": 0.6,
+                            "tier_label": "T20%",
+                            "stage_label": "T20%",
+                            "bottleneck_window": "5h",
+                            "bottleneck_reset_left_human": "30m",
+                            "weekly_reset_left_human": "2d",
+                            "w5h_reset_left_human": "30m",
+                        }
+                    ],
+                    "decision": "pool_keep",
+                    "target_account": "both@example.com",
+                    "in_sync": True,
+                }
+            )
+        chk_out = chk_buf.getvalue()
+        self.assertIn("wk剩2d", chk_out)
+        self.assertIn("5h剩30m", chk_out)
+
+    def test_49_burn_to_zero_scheme_a_precise_cooldown_and_429_lag_guard(self):
+        now = int(time.time())
+
+        def _mk(aid, email, w5h, weekly, h5_off_s, wk_off_s, mod_pct=None, obs_ts=None):
+            gm = int(round(min(w5h, weekly) * 100)) if mod_pct is None else mod_pct
+            a = _acct_payload(
+                aid,
+                email,
+                w5h=w5h,
+                weekly=weekly,
+                gem_pct=gm,
+                now=(now if obs_ts is None else obs_ts),
+            )
+            h5_iso = _dt.datetime.fromtimestamp(now + h5_off_s, tz=_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            wk_iso = _dt.datetime.fromtimestamp(now + wk_off_s, tz=_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            a["quota"]["quota_groups"][0]["buckets"][0]["reset_time"] = wk_iso
+            a["quota"]["quota_groups"][0]["buckets"][1]["reset_time"] = h5_iso
+            for m in a["quota"]["models"]:
+                if "gemini" in m["name"] and "argon" not in m["name"]:
+                    m["reset_time"] = h5_iso
+            return a
+
+        # 1) Default policy: threshold=0.0, urgent_threshold=0.0, stair_thresholds="off", weekly_reset_upgrade=False
+        pol = config.get_effective_policy({})
+        self.assertEqual(pol["threshold"], 0.0)
+        self.assertEqual(pol["urgent_threshold"], 0.0)
+        self.assertEqual(pol["stair_thresholds"], "off")
+        self.assertFalse(pol["weekly_reset_upgrade"])
+
+        args_burn = self._args(cli_only=True, threshold=0.0, urgent_threshold=0.05, stair_thresholds="off")
+
+        # 2) Burn-to-zero: eff=0.15 / 0.05 / 0.02 all keep active (even with legacy urgent_threshold=0.05!)
+        for eff_val in (0.15, 0.05, 0.02):
+            a_cur = _mk("id-1", "cur@example.com", eff_val, eff_val, 4 * 3600, 12 * 3600, mod_pct=max(1, int(round(eff_val * 100))))
+            a_alt = _mk("id-2", "alt@example.com", 1.0, 1.0, 4 * 3600, 5 * 86400)
+            self._write_custom_pool([a_cur, a_alt], desktop_id="id-1")
+            switcher.sync_cli_only(a_cur, no_reload=True, sync_cursor_flag=False, force=True)
+            st = engine.evaluate_pool_once(args_burn, {}, now=now, dry_run=False)
+            self.assertEqual(st["decision"], "pool_keep", "eff=%s must NOT switch out early" % eff_val)
+            self.assertEqual(st["target_account"], "cur@example.com")
+
+        # 3) Burn-to-zero switch-out at models_min==0.0 (even if w5h/weekly still > 0)
+        a_m0 = _mk("id-1", "m0@example.com", 0.40, 0.60, 2 * 3600, 4 * 86400, mod_pct=0)
+        a_next = _mk("id-2", "next@example.com", 0.90, 0.90, 4 * 3600, 5 * 86400)
+        self._write_custom_pool([a_m0, a_next], desktop_id="id-1")
+        switcher.sync_cli_only(a_m0, no_reload=True, sync_cursor_flag=False, force=True)
+        st_m0 = engine.evaluate_pool_once(args_burn, {}, now=now, dry_run=False)
+        self.assertEqual(st_m0["action"], "switched")
+        self.assertEqual(st_m0["target_account"], "next@example.com")
+
+        # 4) Admission >0%: weekly remaining 3% (earliest weekly reset) MUST be selected without 5% floor block
+        a_3pct = _mk("id-3p", "three@example.com", 0.80, 0.03, 4 * 3600, 6 * 3600, mod_pct=3)
+        a_full = _mk("id-fu", "full@example.com", 1.0, 1.0, 4 * 3600, 5 * 86400, mod_pct=100)
+        self._write_custom_pool([a_full, a_3pct], desktop_id="id-fu")
+        picked, _, _ = quota.pick_healthy(0.0, now=now, group="gemini")
+        self.assertIsNotNone(picked)
+        self.assertEqual(picked["email"], "three@example.com")
+
+        # 5) Scheme A zero-jitter: using #2 (healthy, later wk reset), #1 recovers 5h=100% with much earlier wk reset -> NO interruption;
+        #    once #2 hits 0%, switch right back to #1!
+        a_1 = _mk("id-1", "acct1@example.com", 1.0, 0.60, 4 * 3600, 6 * 3600, mod_pct=60)
+        a_2 = _mk("id-2", "acct2@example.com", 0.50, 0.80, 4 * 3600, 6 * 86400, mod_pct=50)
+        self._write_custom_pool([a_1, a_2], desktop_id="id-2")
+        switcher.sync_cli_only(a_2, no_reload=True, sync_cursor_flag=False, force=True)
+        st_keep = engine.evaluate_pool_once(args_burn, {}, now=now, dry_run=False)
+        self.assertEqual(st_keep["decision"], "pool_keep")
+        self.assertEqual(st_keep["target_account"], "acct2@example.com")
+
+        a_2_empty = _mk("id-2", "acct2@example.com", 0.0, 0.70, 3 * 3600, 6 * 86400, mod_pct=0)
+        self._write_custom_pool([a_1, a_2_empty], desktop_id="id-2")
+        st_back = engine.evaluate_pool_once(args_burn, {}, now=now, dry_run=False)
+        self.assertEqual(st_back["action"], "switched")
+        self.assertEqual(st_back["target_account"], "acct1@example.com")
+
+        # 6) Precise cooldown windows:
+        #    (a) 5h=0, weekly=0.5 -> lock to 5h reset (2h), NOT weekly reset (4d); auto-unlocks after 2h
+        a_5h0 = _mk("id-5h0", "fiveh0@example.com", 0.0, 0.50, 2 * 3600, 4 * 86400, mod_pct=0)
+        s_5h0 = quota.quota_score(a_5h0, now=now, group="gemini", threshold=0.0)
+        self.assertEqual(engine._quarantine_secs_from_score(s_5h0, now), 2 * 3600)
+        self._write_custom_pool([a_5h0, a_full], desktop_id="id-5h0")
+        switcher.sync_cli_only(a_5h0, no_reload=True, sync_cursor_flag=False, force=True)
+        cd_state_5h = {}
+        st_5h_sw = engine.evaluate_pool_once(args_burn, cd_state_5h, now=now, dry_run=False)
+        self.assertEqual(st_5h_sw["target_account"], "full@example.com")
+        self.assertEqual(quota.quarantine_left(cd_state_5h, "fiveh0@example.com", now=now, group="gemini"), 2 * 3600)
+        self.assertEqual(quota.quarantine_left(cd_state_5h, "fiveh0@example.com", now=now + 2 * 3600 + 1, group="gemini"), 0)
+
+        #    (b) weekly=0, 5h=1.0 -> lock to weekly reset (4d); even if 5h advances in a later snapshot, stay locked
+        a_wk0 = _mk("id-wk0", "wk0@example.com", 1.0, 0.0, 2 * 3600, 4 * 86400, mod_pct=0)
+        s_wk0 = quota.quota_score(a_wk0, now=now, group="gemini", threshold=0.0)
+        self.assertEqual(engine._quarantine_secs_from_score(s_wk0, now), 4 * 86400)
+        self.assertEqual(engine._quarantine_secs_from_score(s_wk0, now, hit_reset_secs=1800), 4 * 86400)
+        wk_state = {}
+        quota.set_account_cooldown(
+            wk_state,
+            "wk0@example.com",
+            now + 4 * 86400,
+            "threshold_urgent",
+            now=now,
+            group="gemini",
+            meta=quota.cooldown_meta_from_score(s_wk0),
+        )
+        # Snapshot 120s later with 5h reset advanced +1h but weekly still 0 (and even lagged non-zero weekly in same window)
+        a_wk0_5h_adv = _mk("id-wk0", "wk0@example.com", 1.0, 0.0, 3 * 3600, 4 * 86400, mod_pct=0, obs_ts=now + 120)
+        a_wk0_lag_same_win = _mk("id-wk0", "wk0@example.com", 1.0, 0.40, 3 * 3600, 4 * 86400, mod_pct=40, obs_ts=now + 120)
+        self.assertEqual(quota.reconcile_cooldowns(wk_state, {"wk0@example.com": a_wk0_5h_adv}, "gemini", 0.0, now=now + 120), [])
+        self.assertEqual(quota.reconcile_cooldowns(wk_state, {"wk0@example.com": a_wk0_lag_same_win}, "gemini", 0.0, now=now + 120), [])
+        self.assertGreater(quota.quarantine_left(wk_state, "wk0@example.com", now=now + 120, group="gemini"), 3 * 86400)
+        # When weekly reset window genuinely advances, unlock succeeds
+        a_wk0_reset = _mk("id-wk0", "wk0@example.com", 1.0, 1.0, 5 * 3600, 7 * 86400, mod_pct=100, obs_ts=now + 120)
+        healed_wk = dict(quota.reconcile_cooldowns(wk_state, {"wk0@example.com": a_wk0_reset}, "gemini", 0.0, now=now + 120))
+        self.assertEqual(healed_wk.get("wk0@example.com"), "healed_gemini")
+        self.assertEqual(quota.quarantine_left(wk_state, "wk0@example.com", now=now + 120, group="gemini"), 0)
+
+        # 7) 429 lagging-snapshot guard in reconcile_cooldowns Case B:
+        #    Locked on 429 when snapshot lagged at 50%; 65s later still 50% with same reset_ts -> MUST stay locked!
+        a_lag = _mk("id-lag", "lag@example.com", 0.50, 0.50, 3 * 3600, 4 * 86400, mod_pct=50, obs_ts=now)
+        s_lag = quota.quota_score(a_lag, now=now, group="gemini", threshold=0.0)
+        lag_state = {}
+        quota.set_account_cooldown(
+            lag_state,
+            "lag@example.com",
+            now + 3 * 3600,
+            "quota_error_429",
+            now=now,
+            group="gemini",
+            meta=quota.cooldown_meta_from_score(s_lag),
+        )
+        a_lag_later = _mk("id-lag", "lag@example.com", 0.50, 0.50, 3 * 3600, 4 * 86400, mod_pct=50, obs_ts=now + 65)
+        self.assertEqual(
+            quota.reconcile_cooldowns(lag_state, {"lag@example.com": a_lag_later}, "gemini", 0.0, now=now + 65),
+            [],
+        )
+        self.assertGreater(quota.quarantine_left(lag_state, "lag@example.com", now=now + 65, group="gemini"), 2 * 3600)
+
+        #    When reset_ts genuinely advances (>600s), unlock succeeds
+        a_lag_reset = _mk("id-lag", "lag@example.com", 1.0, 0.50, 5 * 3600, 4 * 86400, mod_pct=50, obs_ts=now + 65)
+        healed_reset = dict(quota.reconcile_cooldowns(lag_state, {"lag@example.com": a_lag_reset}, "gemini", 0.0, now=now + 65))
+        self.assertEqual(healed_reset.get("lag@example.com"), "healed_gemini")
+        self.assertEqual(quota.quarantine_left(lag_state, "lag@example.com", now=now + 65, group="gemini"), 0)
+
+        #    When locked at low eff (0.02) and later rebounds (>0.20 with models_min>0), unlock succeeds
+        a_low = _mk("id-low", "low@example.com", 0.02, 0.50, 3 * 3600, 4 * 86400, mod_pct=2, obs_ts=now)
+        s_low = quota.quota_score(a_low, now=now, group="gemini", threshold=0.0)
+        rebound_state = {}
+        quota.set_account_cooldown(
+            rebound_state,
+            "low@example.com",
+            now + 3 * 3600,
+            "quota_error_429",
+            now=now,
+            group="gemini",
+            meta=quota.cooldown_meta_from_score(s_low),
+        )
+        a_rebound = _mk("id-low", "low@example.com", 0.80, 0.50, 3 * 3600, 4 * 86400, mod_pct=50, obs_ts=now + 65)
+        healed_reb = dict(quota.reconcile_cooldowns(rebound_state, {"low@example.com": a_rebound}, "gemini", 0.0, now=now + 65))
+        self.assertEqual(healed_reb.get("low@example.com"), "healed_gemini")
+        self.assertEqual(quota.quarantine_left(rebound_state, "low@example.com", now=now + 65, group="gemini"), 0)
+
+    def test_50_429_two_phase_window_prelock_and_calibration(self):
+        now = int(time.time())
+
+        def _mk(aid, email, w5h, weekly, h5_off_s, wk_off_s, mod_pct=None, obs_ts=None, has_resets=True):
+            gm = int(round(min(w5h, weekly) * 100)) if mod_pct is None else mod_pct
+            a = _acct_payload(
+                aid,
+                email,
+                w5h=w5h,
+                weekly=weekly,
+                gem_pct=gm,
+                now=(now if obs_ts is None else obs_ts),
+            )
+            if has_resets:
+                h5_iso = _dt.datetime.fromtimestamp(now + h5_off_s, tz=_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                wk_iso = _dt.datetime.fromtimestamp(now + wk_off_s, tz=_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                a["quota"]["quota_groups"][0]["buckets"][0]["reset_time"] = wk_iso
+                a["quota"]["quota_groups"][0]["buckets"][1]["reset_time"] = h5_iso
+                for m in a["quota"]["models"]:
+                    if "gemini" in m["name"] and "argon" not in m["name"]:
+                        m["reset_time"] = h5_iso
+            else:
+                for b in a["quota"]["quota_groups"][0]["buckets"]:
+                    b.pop("reset_time", None)
+                for m in a["quota"]["models"]:
+                    if "gemini" in m["name"] and "argon" not in m["name"]:
+                        m.pop("reset_time", None)
+            return a
+
+        # 1) 429 without reset_after + lagging snapshot (w5h=0.50, weekly=0.60, w5h_rts=now+7200) -> prelock to 7200s & pending=True
+        a_lag = _mk("id-1", "lag1@example.com", 0.50, 0.60, 7200, 4 * 86400, mod_pct=50, obs_ts=now)
+        s_lag = quota.quota_score(a_lag, now=now, group="gemini", threshold=0.0)
+        self.assertEqual(engine._quarantine_secs_from_score(s_lag, now, hit_reset_secs=None, is_429=True), 7200)
+        meta1 = quota.cooldown_meta_from_score(s_lag, is_429=True)
+        self.assertTrue(meta1.get("pending_window_confirm"))
+        self.assertEqual(meta1.get("locked_weekly_frac"), 0.6)
+
+        st1 = {}
+        quota.set_account_cooldown(st1, "lag1@example.com", now + 7200, "quota_error_429", now=now, group="gemini", meta=meta1)
+
+        # 5) Subsequent lagging snapshot still showing w5h=0.50, weekly=0.60 -> holds prelock, NO premature unlock
+        a_still_lag = _mk("id-1", "lag1@example.com", 0.50, 0.60, 7200, 4 * 86400, mod_pct=50, obs_ts=now + 120)
+        self.assertEqual(quota.reconcile_cooldowns(st1, {"lag1@example.com": a_still_lag}, "gemini", 0.0, now=now + 120), [])
+        self.assertEqual(quota.quarantine_left(st1, "lag1@example.com", now=now + 120, group="gemini"), 7200 - 120)
+
+        # 2) New snapshot confirms weekly=0.0 -> upgrades until to weekly_reset_ts & clears pending_window_confirm
+        a_wk0 = _mk("id-1", "lag1@example.com", 0.50, 0.0, 7200, 4 * 86400, mod_pct=0, obs_ts=now + 180)
+        cal_wk = dict(quota.reconcile_cooldowns(st1, {"lag1@example.com": a_wk0}, "gemini", 0.0, now=now + 180))
+        self.assertEqual(cal_wk.get("lag1@example.com"), "calibrated_weekly_gemini")
+        ent1 = st1["account_cooldowns"]["lag1@example.com"]["groups"]["gemini"]
+        self.assertEqual(ent1["until"], now + 4 * 86400)
+        self.assertFalse(ent1["pending_window_confirm"])
+        self.assertEqual(ent1["locked_weekly_frac"], 0.0)
+        self.assertEqual(ent1["locked_bottleneck"], "weekly")
+
+        # 3) 429 without reset_after + weekly low prelock (weekly=0.08, w5h=0.20) -> prelocks weekly_rts;
+        #    later snapshot proves w5h=0.0, weekly=0.08 -> calibrates DOWN to exact w5h_rts & clears pending
+        a_wklow = _mk("id-2", "wklow@example.com", 0.20, 0.08, 3600, 3 * 86400, mod_pct=8, obs_ts=now)
+        s_wklow = quota.quota_score(a_wklow, now=now, group="gemini", threshold=0.0)
+        self.assertEqual(engine._quarantine_secs_from_score(s_wklow, now, hit_reset_secs=None, is_429=True), 3 * 86400)
+        meta2 = quota.cooldown_meta_from_score(s_wklow, is_429=True)
+        self.assertTrue(meta2.get("pending_window_confirm"))
+        self.assertEqual(meta2.get("locked_weekly_frac"), 0.08)
+
+        st2 = {}
+        quota.set_account_cooldown(st2, "wklow@example.com", now + 3 * 86400, "quota_error_429", now=now, group="gemini", meta=meta2)
+        a_5h0_confirm = _mk("id-2", "wklow@example.com", 0.0, 0.08, 3600, 3 * 86400, mod_pct=0, obs_ts=now + 90)
+        cal_5h = dict(quota.reconcile_cooldowns(st2, {"wklow@example.com": a_5h0_confirm}, "gemini", 0.0, now=now + 90))
+        self.assertEqual(cal_5h.get("wklow@example.com"), "calibrated_5h_gemini")
+        ent2 = st2["account_cooldowns"]["wklow@example.com"]["groups"]["gemini"]
+        self.assertEqual(ent2["until"], now + 3600)
+        self.assertFalse(ent2["pending_window_confirm"])
+        self.assertEqual(ent2["locked_bottleneck"], "5h")
+        self.assertEqual(ent2["locked_weekly_frac"], 0.08)
+
+        # 4) 429 without reset_after + missing reset timestamps -> fallback 1800s;
+        #    later snapshot shows w5h=0.0 with w5h_rts=now+5400 -> upgrades to 5400s
+        a_no_rts = _mk("id-3", "norts@example.com", 0.50, 0.60, 0, 0, mod_pct=50, obs_ts=now, has_resets=False)
+        s_no_rts = quota.quota_score(a_no_rts, now=now, group="gemini", threshold=0.0)
+        self.assertEqual(engine._quarantine_secs_from_score(s_no_rts, now, hit_reset_secs=None, is_429=True), config.DEFAULT_QUARANTINE_SECONDS)
+        meta3 = quota.cooldown_meta_from_score(s_no_rts, is_429=True)
+        self.assertTrue(meta3.get("pending_window_confirm"))
+
+        st3 = {}
+        quota.set_account_cooldown(st3, "norts@example.com", now + config.DEFAULT_QUARANTINE_SECONDS, "quota_error_429", now=now, group="gemini", meta=meta3)
+        a_5h0_later = _mk("id-3", "norts@example.com", 0.0, 0.60, 5400, 4 * 86400, mod_pct=0, obs_ts=now + 60)
+        cal_up = dict(quota.reconcile_cooldowns(st3, {"norts@example.com": a_5h0_later}, "gemini", 0.0, now=now + 60))
+        self.assertEqual(cal_up.get("norts@example.com"), "calibrated_5h_gemini")
+        ent3 = st3["account_cooldowns"]["norts@example.com"]["groups"]["gemini"]
+        self.assertEqual(ent3["until"], now + 5400)
+        self.assertFalse(ent3["pending_window_confirm"])
 
 
 if __name__ == "__main__":

@@ -42,6 +42,10 @@ WORK_LEASE_STOP_RESERVE_SECONDS = 60
 WORK_LEASE_RENEW_STEP_SECONDS = 600
 
 DEFAULT_GEMINI_STAIR_THRESHOLDS = (0.20, 0.10, 0.05, 0.00)
+DEFAULT_THRESHOLD = 0.0
+DEFAULT_URGENT_THRESHOLD = 0.0
+DEFAULT_STAIR_THRESHOLDS = "off"
+DEFAULT_WEEKLY_RESET_UPGRADE = False
 STAIR_BURN_THROUGH_SECONDS = 7200
 STAIR_MIN_DELTA = 0.03
 STAIR_DEBOUNCE_SECONDS = MIN_QUARANTINE_SECONDS
@@ -209,9 +213,18 @@ def get_effective_policy(user_cfg=None):
     group = raw_group.strip() if isinstance(raw_group, str) and raw_group.strip() else "gemini"
 
     try:
-        threshold = float(cfg["threshold"]) if cfg.get("threshold") is not None else 0.15
+        threshold = float(cfg["threshold"]) if cfg.get("threshold") is not None else DEFAULT_THRESHOLD
     except (TypeError, ValueError):
-        threshold = 0.15
+        threshold = DEFAULT_THRESHOLD
+
+    try:
+        urgent_threshold = (
+            float(cfg["urgent_threshold"])
+            if cfg.get("urgent_threshold") is not None
+            else DEFAULT_URGENT_THRESHOLD
+        )
+    except (TypeError, ValueError):
+        urgent_threshold = DEFAULT_URGENT_THRESHOLD
 
     raw_stairs = cfg.get("stair_thresholds")
     if isinstance(raw_stairs, (list, tuple)):
@@ -219,7 +232,15 @@ def get_effective_policy(user_cfg=None):
     elif isinstance(raw_stairs, str) and raw_stairs.strip():
         stair_thresholds = raw_stairs.strip()
     else:
-        stair_thresholds = ",".join("%.2f" % x for x in DEFAULT_GEMINI_STAIR_THRESHOLDS)
+        stair_thresholds = DEFAULT_STAIR_THRESHOLDS
+
+    raw_wru = cfg.get("weekly_reset_upgrade")
+    if raw_wru is None:
+        weekly_reset_upgrade = DEFAULT_WEEKLY_RESET_UPGRADE
+    elif isinstance(raw_wru, str):
+        weekly_reset_upgrade = raw_wru.strip().lower() in ("1", "true", "yes", "on")
+    else:
+        weekly_reset_upgrade = bool(raw_wru)
 
     try:
         burn_through_seconds = (
@@ -288,7 +309,9 @@ def get_effective_policy(user_cfg=None):
     return {
         "group": group,
         "threshold": threshold,
+        "urgent_threshold": urgent_threshold,
         "stair_thresholds": stair_thresholds,
+        "weekly_reset_upgrade": weekly_reset_upgrade,
         "burn_through_seconds": burn_through_seconds,
         "extra_logs": get_extra_log_patterns(),
         "circuit_breaker": cb,
