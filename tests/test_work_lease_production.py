@@ -1553,6 +1553,90 @@ class TestNineFixesVerification(WorkLeaseSandboxMixin, unittest.TestCase):
                 self.assertFalse(neg_sd["systemd_units_closed"], neg_sd)
                 self.assertIn("execstart_mismatch", neg_sd["systemd_units_reason"])
 
+    def test_single_layer_wrapper_audit_and_dsh_shim_integrity(self):
+        from agy_follow_lib import deploy_gate
+
+        with tempfile.TemporaryDirectory(prefix="single-wrap-") as td:
+            p = pathlib.Path(td)
+            single_bin = p / "agy"
+            single_bin.write_text(
+                "#!/bin/sh\n"
+                "# agy-swap outer wrapper removed\n"
+                'export AGY_CLI_FORCE_FILE_TOKEN_STORAGE="${AGY_CLI_FORCE_FILE_TOKEN_STORAGE:-1}"\n'
+                'exec "$HOME/.local/libexec/agy" "$@"\n',
+                encoding="utf-8",
+            )
+            lib_shim = p / "libexec_agy"
+            lib_shim.write_text(
+                "#!/bin/bash\n"
+                "# managed-by=dsh-agy-shim v2\n"
+                'if [ "${AGY_FOLLOW_SKIP:-0}" != "1" ]; then echo jit; fi\n',
+                encoding="utf-8",
+            )
+            shim_tmpl = p / "agy-shim.sh"
+            shim_tmpl.write_text(lib_shim.read_text(encoding="utf-8"), encoding="utf-8")
+            adapter = p / "adapter.py"
+            adapter.write_text(
+                "def build_env(env):\n"
+                '    env["AGY_SWAP_NO_AUTO"] = "1"\n'
+                '    env["AGY_SWAP_SKIP_SYNC"] = "1"\n'
+                '    env["AGY_FOLLOW_SKIP"] = "1"\n'
+                '    env["AGY_DISPATCH_NO_ROTATE"] = "1"\n'
+                "    return env\n",
+                encoding="utf-8",
+            )
+
+            pos = deploy_gate.audit_wrappers_and_timers(
+                wrapper_bin=single_bin,
+                wrapper_libexec=lib_shim,
+                adapter_py=adapter,
+                shim_template=shim_tmpl,
+            )
+            self.assertTrue(pos["wrappers_honor_suppression"], pos)
+            self.assertTrue(pos["adapter_sets_suppressions"], pos)
+
+            # Missing AGY_CLI_FORCE_FILE_TOKEN_STORAGE fails
+            bad_no_env = p / "agy_no_env"
+            bad_no_env.write_text('#!/bin/sh\nexec "$HOME/.local/libexec/agy" "$@"\n', encoding="utf-8")
+            self.assertFalse(
+                deploy_gate.audit_wrappers_and_timers(
+                    wrapper_bin=bad_no_env, wrapper_libexec=lib_shim, adapter_py=adapter, shim_template=shim_tmpl
+                )["wrappers_honor_suppression"]
+            )
+
+            # Missing libexec/agy exec forward fails
+            bad_no_exec = p / "agy_no_exec"
+            bad_no_exec.write_text(
+                '#!/bin/sh\nexport AGY_CLI_FORCE_FILE_TOKEN_STORAGE="${AGY_CLI_FORCE_FILE_TOKEN_STORAGE:-1}"\nexec /usr/bin/true\n',
+                encoding="utf-8",
+            )
+            self.assertFalse(
+                deploy_gate.audit_wrappers_and_timers(
+                    wrapper_bin=bad_no_exec, wrapper_libexec=lib_shim, adapter_py=adapter, shim_template=shim_tmpl
+                )["wrappers_honor_suppression"]
+            )
+
+            # Active agy-swap call without legacy suppression vars fails
+            bad_swap = p / "agy_swap_active"
+            bad_swap.write_text(
+                '#!/bin/sh\nexport AGY_CLI_FORCE_FILE_TOKEN_STORAGE="${AGY_CLI_FORCE_FILE_TOKEN_STORAGE:-1}"\nagy-swap --sync-session\nexec "$HOME/.local/libexec/agy" "$@"\n',
+                encoding="utf-8",
+            )
+            self.assertFalse(
+                deploy_gate.audit_wrappers_and_timers(
+                    wrapper_bin=bad_swap, wrapper_libexec=lib_shim, adapter_py=adapter, shim_template=shim_tmpl
+                )["wrappers_honor_suppression"]
+            )
+
+            # libexec/agy missing managed-by=dsh-agy-shim fails
+            bad_lib = p / "bad_libexec_agy"
+            bad_lib.write_text('#!/bin/bash\nif [ "${AGY_FOLLOW_SKIP:-0}" != "1" ]; then echo x; fi\n', encoding="utf-8")
+            self.assertFalse(
+                deploy_gate.audit_wrappers_and_timers(
+                    wrapper_bin=single_bin, wrapper_libexec=bad_lib, adapter_py=adapter, shim_template=shim_tmpl
+                )["wrappers_honor_suppression"]
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

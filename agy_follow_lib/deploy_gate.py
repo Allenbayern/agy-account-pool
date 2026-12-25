@@ -811,6 +811,25 @@ def _audit_systemd_units(
     return True, "ok", details
 
 
+def _check_wrapper_bin(btxt: str) -> bool:
+    """Accept single-layer thin wrapper to libexec/agy or legacy suppressed agy-swap wrapper."""
+    active_lines = [
+        ln.strip()
+        for ln in btxt.splitlines()
+        if ln.strip() and not ln.lstrip().startswith("#")
+    ]
+    is_single_layer = (
+        "AGY_CLI_FORCE_FILE_TOKEN_STORAGE" in btxt
+        and any("libexec/agy" in ln and "exec" in ln for ln in active_lines)
+        and not any("agy-swap" in ln or "--sync-session" in ln for ln in active_lines)
+    )
+    is_legacy_suppressed = (
+        "AGY_SWAP_NO_AUTO:-0" in btxt
+        and "AGY_SWAP_SKIP_SYNC:-0" in btxt
+    )
+    return is_single_layer or is_legacy_suppressed
+
+
 def audit_wrappers_and_timers(
     *,
     wrapper_bin: pathlib.Path,
@@ -827,12 +846,12 @@ def audit_wrappers_and_timers(
     bin_ok = False
     if wrapper_bin.is_file():
         btxt = wrapper_bin.read_text(encoding="utf-8", errors="replace")
-        bin_ok = ("AGY_SWAP_NO_AUTO:-0" in btxt) and ("AGY_SWAP_SKIP_SYNC:-0" in btxt)
+        bin_ok = _check_wrapper_bin(btxt)
 
     lib_ok = False
     if wrapper_libexec.is_file():
         ltxt = wrapper_libexec.read_text(encoding="utf-8", errors="replace")
-        lib_ok = "AGY_FOLLOW_SKIP:-0" in ltxt
+        lib_ok = ("AGY_FOLLOW_SKIP:-0" in ltxt) and ("managed-by=dsh-agy-shim" in ltxt)
 
     shim_ok = True
     if shim_template is not None:
@@ -840,7 +859,7 @@ def audit_wrappers_and_timers(
             shim_ok = False
         else:
             stxt = shim_template.read_text(encoding="utf-8", errors="replace")
-            shim_ok = "AGY_FOLLOW_SKIP:-0" in stxt
+            shim_ok = ("AGY_FOLLOW_SKIP:-0" in stxt) and ("managed-by=dsh-agy-shim" in stxt)
 
     adapter_ok = _check_adapter_suppressions(adapter_py)
     ovr = wrapper_env_overrides or {}
