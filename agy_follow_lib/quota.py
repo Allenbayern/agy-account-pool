@@ -765,7 +765,7 @@ def reconcile_cooldowns(state, accounts_by_email, group, threshold, now=None, to
         if (
             is_legacy
             and norm_group in ("gemini", "claude")
-            and str(info.get("reason") or "") not in ("manual_rotate", "rotate_manual")
+            and str(info.get("reason") or "") not in ("manual_rotate", "rotate_manual", "account_ineligible")
             and target_alive
             and (not target_score.get("stale"))
             and (not target_score.get("projected_reset"))
@@ -801,7 +801,7 @@ def reconcile_cooldowns(state, accounts_by_email, group, threshold, now=None, to
                 and (not target_score.get("projected_reset"))
             )
             is_stale_long_lock_heal = bool(
-                reason not in ("manual_rotate", "rotate_manual")
+                reason not in ("manual_rotate", "rotate_manual", "account_ineligible")
                 and set_at > 0
                 and (until - set_at) > DEFAULT_QUARANTINE_SECONDS
                 and target_alive

@@ -62,6 +62,41 @@ _FATAL_BANNED_RE = re.compile(
     re.I,
 )
 
+_ACCOUNT_INELIGIBLE_RE = re.compile(
+    r"(account\s+ineligible|"
+    r"not\s+eligible\s+for\s+antigravity|"
+    r"not\s+currently\s+available\s+in\s+your\s+location|"
+    r"eligibility\s+check\s+failed)",
+    re.I,
+)
+_INELIGIBLE_IGNORE_MARKERS = (
+    "runner.go:",
+    "llm_monitor.go:",
+    "monitor sir_flash_lite",
+    "failed transiently",
+    "tls handshake timeout",
+    "dial tcp",
+    "no such host",
+    "i/o timeout",
+    "connection refused",
+    "invalid_grant",
+    "unauthenticated",
+    "deadline exceeded",
+    "context canceled",
+    "loadcodeassist",
+    "reconcile_summaries.go",
+    "rpcs_plugin_auth.go",
+    "updates.go:",
+)
+_INELIGIBLE_CONTEXT_MARKERS = (
+    "server_oauth.go:",
+    "printmode.go:",
+    "errorreport.go:",
+    "error_parsing.go:",
+    "agent executor error",
+    "account ineligible:",
+)
+
 _DIR_CACHE = {}
 _DIR_CACHE_TTL = 15.0
 _MAX_ACTIVE_DIRS = 40
@@ -127,6 +162,11 @@ def _is_acp_log_path(path):
     return base.startswith("acp-server-") and base.endswith(".log")
 
 
+def _is_cli_log_path(path):
+    base = os.path.basename(path or "")
+    return base.startswith("cli-") and base.endswith(".log")
+
+
 def _extract_acp_pid(path):
     m = _ACP_PID_RE.search(os.path.basename(path or ""))
     if not m:
@@ -158,12 +198,29 @@ def is_quota_error_line(line, extra_source=False, source=None):
     return bool(_QUOTA_ERR_RE.search(line))
 
 
+def is_account_ineligible_line(line, extra_source=False, source=None):
+    if not line:
+        return False
+    low = line.lower()
+    for marker in _INELIGIBLE_IGNORE_MARKERS:
+        if marker in low:
+            return False
+    if not _ACCOUNT_INELIGIBLE_RE.search(line):
+        return False
+    if extra_source or source == "extra":
+        return True
+    return any(m in low for m in _INELIGIBLE_CONTEXT_MARKERS) or bool(_GLOG_TS_RE.search(line))
+
+
 def classify_fatal_risk_line(line):
     if not line:
         return None
     if _FATAL_UBERPROXY_RE.search(line):
         return "uberproxy"
     if _FATAL_INVALID_GRANT_RE.search(line):
+        from .auth_guard import is_non_core_auth_line
+        if is_non_core_auth_line(line):
+            return None
         return "invalid_grant"
     if _FATAL_BANNED_RE.search(line):
         return "account_banned"
@@ -245,7 +302,12 @@ def _watched_log_paths(cli_only=False, extra_logs=None, now=None):
             rp = os.path.realpath(p)
             if rp not in seen:
                 seen.add(rp)
-                src = "acp" if _is_acp_log_path(p) else "extra"
+                if _is_acp_log_path(p):
+                    src = "acp"
+                elif _is_cli_log_path(p):
+                    src = "cli"
+                else:
+                    src = "extra"
                 targets.append((src, p))
     return targets
 
@@ -336,9 +398,10 @@ def scan_logs_for_events(
 
         acp_email = None
         acp_pid = None
-        if source == "acp":
-            acp_key, acp_email, acp_pid = _resolve_acp_identity(state, path, st, now=now)
+        if source in ("acp", "cli"):
+            acp_key, acp_email, resolved_pid = _resolve_acp_identity(state, path, st, now=now)
             active_acp_keys.append(acp_key)
+            acp_pid = resolved_pid if source == "acp" else None
 
         cur = cursors.get(path)
         if cur is None:
@@ -379,11 +442,13 @@ def scan_logs_for_events(
         cursors[path] = {"inode": st.st_ino, "offset": st.st_size}
         text = chunk.decode("utf-8", errors="replace")
 
-        if source == "acp":
-            _, acp_email, acp_pid = _resolve_acp_identity(state, path, st, chunk_text=text, now=now)
+        if source in ("acp", "cli"):
+            _, acp_email, resolved_pid = _resolve_acp_identity(state, path, st, chunk_text=text, now=now)
+            if source == "acp":
+                acp_pid = resolved_pid
 
         for line in text.splitlines():
-            if source == "acp":
+            if source in ("acp", "cli"):
                 m_auth = _ACP_AUTH_RE.search(line)
                 if m_auth:
                     acp_email = m_auth.group(1).strip().lower()
@@ -393,12 +458,30 @@ def scan_logs_for_events(
                     "kind": fatal_kind,
                     "source": source,
                     "path": path,
-                    "log_email": acp_email if source == "acp" else None,
-                    "log_acct": account_alias(acp_email) if (source == "acp" and acp_email) else None,
+                    "log_email": acp_email if source in ("acp", "cli") else None,
+                    "log_acct": account_alias(acp_email) if (source in ("acp", "cli") and acp_email) else None,
                     "acp_pid": acp_pid if source == "acp" else None,
                     "line_summary": redact_text(line.strip())[:240],
                     "detected_at": int(now),
                 })
+                continue
+            if is_account_ineligible_line(line, extra_source=(source == "extra"), source=source):
+                inelig_hit = {
+                    "kind": "account_ineligible",
+                    "source": source,
+                    "path": path,
+                    "line_summary": redact_text(line.strip())[:240],
+                    "reset_secs": None,
+                    "detected_at": int(now),
+                }
+                if source == "acp":
+                    inelig_hit["log_email"] = acp_email
+                    inelig_hit["log_acct"] = account_alias(acp_email) if acp_email else None
+                    inelig_hit["acp_pid"] = acp_pid
+                elif source == "cli" and acp_email:
+                    inelig_hit["log_email"] = acp_email
+                    inelig_hit["log_acct"] = account_alias(acp_email)
+                hits.append(inelig_hit)
                 continue
             if is_quota_error_line(line, extra_source=(source == "extra"), source=source):
                 hit = {

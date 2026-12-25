@@ -12,7 +12,7 @@ Environment=AGY_NO_NOTIFY=1
 Environment=AGY_FOLLOW_LOG_MAX_BYTES={{LOG_MAX_BYTES}}
 Environment=AGY_FOLLOW_LOG_BACKUPS={{LOG_BACKUPS}}{{ALERT_CMD_SYSTEMD_LINE}}
 Environment=PATH={{BIN_DIR}}:/usr/local/bin:/usr/bin:/bin
-ExecStart={{PYTHON3}} {{BIN_DIR}}/agy-account-follow --watch --mode pool{{CLI_ONLY_ARG}}{{NO_NOTIFY_ARG}} --threshold {{THRESHOLD}} --group {{GROUP}} --poll-seconds {{POLL_SECONDS}} --quota-poll-seconds {{QUOTA_POLL_SECONDS}}{{EXTRA_LOG_ARGS}}
+ExecStart={{PYTHON3}} {{BIN_DIR}}/agy-account-follow --watch --mode pool{{CLI_ONLY_ARG}}{{NO_NOTIFY_ARG}} --threshold {{THRESHOLD}} --group {{GROUP}} --poll-seconds {{POLL_SECONDS}} --quota-poll-seconds {{QUOTA_POLL_SECONDS}} --extra-log "{{HOME}}/.gemini/antigravity-cli/log/cli-*.log"{{EXTRA_LOG_ARGS}}
 Restart=always
 RestartSec=5
 TimeoutStopSec=15

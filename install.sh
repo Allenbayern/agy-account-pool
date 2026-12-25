@@ -191,7 +191,12 @@ def _sd_quote(val):
         return clean
     return '"' + clean.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
-extra_args = "".join(" --extra-log " + _sd_quote(p) for p in extra_logs if p.strip())
+default_cli_glob = home.rstrip("/") + "/.gemini/antigravity-cli/log/cli-*.log"
+extra_args = "".join(
+    " --extra-log " + _sd_quote(p)
+    for p in extra_logs
+    if p.strip() and p.strip() != default_cli_glob
+)
 alert_line = ("\nEnvironment=AGY_FOLLOW_ALERT_CMD=" + _sd_quote(alert_cmd)) if alert_cmd.strip() else ""
 replacements = (
     ("{{HOME}}", home),

@@ -8,6 +8,7 @@ import sys
 import time
 
 from .config import (
+    DEFAULT_INELIGIBLE_QUARANTINE_SECONDS,
     DEFAULT_QUARANTINE_SECONDS,
     MIN_QUARANTINE_SECONDS,
     MIN_SWITCH_INTERVAL_ERROR,
@@ -667,15 +668,38 @@ def evaluate_pool_once(
 
         cb_status = get_circuit_breaker_status(work_state, now=now)
 
-        # Strict 3-state attribution for acp-server-*.log 429 hits:
+        # Partition account_ineligible events from quota 429 events.
+        raw_ineligible_hits = [h for h in error_hits if h.get("kind") == "account_ineligible"]
+        raw_quota_hits = [h for h in error_hits if h.get("kind") != "account_ineligible"]
+
+        # Strict 3-state attribution for acp-server-*.log 429 hits and account_ineligible hits:
         # 1) log_email == active_email -> actionable (isolate + switch + mark PID IMMEDIATE)
         # 2) log_email != active_email -> stale old session (refresh old cooldown + mark PID IMMEDIATE, NO switch)
-        # 3) log_email is None -> unattributed (NO isolate, NO switch)
+        # 3) log_email is None -> unattributed for ACP (NO isolate, NO switch); cli/extra fallback to active
         actionable_hits = []
         stale_acp_hits = []
         unattributed_acp_hits = []
+        actionable_ineligible_hits = []
+        stale_ineligible_hits = []
+        unattributed_ineligible_hits = []
         active_low_check = (active_email or "").strip().lower()
-        for h in error_hits:
+        for h in raw_ineligible_hits:
+            log_em = (h.get("log_email") or "").strip().lower()
+            if h.get("source") == "acp":
+                if not log_em:
+                    unattributed_ineligible_hits.append(h)
+                elif active_low_check and log_em != active_low_check:
+                    stale_ineligible_hits.append(h)
+                elif active_low_check and log_em == active_low_check:
+                    actionable_ineligible_hits.append(h)
+                else:
+                    unattributed_ineligible_hits.append(h)
+            elif log_em and (not active_low_check or log_em != active_low_check):
+                stale_ineligible_hits.append(h)
+            else:
+                actionable_ineligible_hits.append(h)
+
+        for h in raw_quota_hits:
             if h.get("source") == "acp":
                 log_em = (h.get("log_email") or "").strip().lower()
                 if not log_em:
@@ -688,6 +712,39 @@ def evaluate_pool_once(
                     unattributed_acp_hits.append(h)
             else:
                 actionable_hits.append(h)
+
+        if stale_ineligible_hits:
+            for sh in stale_ineligible_hits:
+                old_em = (sh.get("log_email") or "").strip().lower()
+                if not dry_run and old_em:
+                    set_account_cooldown(
+                        work_state,
+                        old_em,
+                        now + DEFAULT_INELIGIBLE_QUARANTINE_SECONDS,
+                        "account_ineligible",
+                        now=now,
+                        group=None,
+                    )
+                    if sh.get("source") == "acp" and sh.get("acp_pid"):
+                        mark_acp_immediate_pid(
+                            work_state,
+                            sh.get("acp_pid"),
+                            reason="stale_acp_ineligible",
+                            acct_email=old_em,
+                            now=now,
+                        )
+                        acp_reload_requested = True
+                    log(
+                        "STALE_ACCOUNT_INELIGIBLE_ISOLATED old=%s active=%s source=%s q=%ds"
+                        % (old_em, active_email or "?", sh.get("source"), DEFAULT_INELIGIBLE_QUARANTINE_SECONDS)
+                    )
+                    state_dirty = True
+
+        if unattributed_ineligible_hits and not dry_run:
+            log(
+                "ACP_INELIGIBLE_IGNORED_NO_IDENTITY count=%d active=%s"
+                % (len(unattributed_ineligible_hits), active_email or "?")
+            )
 
         if stale_acp_hits:
             norm_target_pre = normalize_group(args.group)
@@ -744,6 +801,8 @@ def evaluate_pool_once(
             )
 
         error_hits = actionable_hits
+        if stale_ineligible_hits or stale_acp_hits:
+            cds = work_state.get("account_cooldowns") or {}
 
         active_score = quota_score(score_acct, now=now, group=args.group, threshold=score_threshold) if score_acct else _empty_score()
         if stair_enabled:
@@ -857,6 +916,17 @@ def evaluate_pool_once(
                     pin_unlocked_now = True
                     if not dry_run:
                         log("MANUAL_PIN_EXPIRED email=%s" % active_email)
+                elif actionable_ineligible_hits and any(
+                    pin_info.get("pinned_at") is None
+                    or h.get("detected_at") is None
+                    or float(h.get("detected_at")) >= float(pin_info.get("pinned_at"))
+                    for h in actionable_ineligible_hits
+                ):
+                    work_state.pop("manual_pin", None)
+                    state_dirty = True
+                    pin_unlocked_now = True
+                    if not dry_run:
+                        log("MANUAL_PIN_CLEARED email=%s reason=account_ineligible" % active_email)
                 elif _is_claude_realtime_exhausted(score_acct, now):
                     work_state.pop("manual_pin", None)
                     state_dirty = True
@@ -974,6 +1044,109 @@ def evaluate_pool_once(
                 work_state.pop("pending_switch", None)
                 save_state(work_state)
                 saved_in_eval = True
+        elif actionable_ineligible_hits:
+            hit = actionable_ineligible_hits[-1]
+            affected = (
+                (hit.get("log_email") or "").strip()
+                or (
+                    cli_email
+                    if cli_only
+                    else (desktop_email if hit.get("source") == "desktop" else (cli_email or desktop_email))
+                )
+            )
+            last_from = (last_sw.get("from") or "").lower()
+            aff_low = (affected or "").lower()
+            unattributed_recent_from = bool(
+                (not hit.get("log_email"))
+                and aff_low
+                and aff_low == last_from
+                and (now - last_ts) < MIN_SWITCH_INTERVAL_ERROR
+            )
+            if unattributed_recent_from:
+                decision = "error_cooldown"
+                note = "刚切换过的旧账号缓冲不可用日志，忽略重复切换"
+                if not dry_run:
+                    save_state(work_state)
+                    saved_in_eval = True
+            else:
+                q_secs = DEFAULT_INELIGIBLE_QUARANTINE_SECONDS
+                if not dry_run and affected:
+                    set_account_cooldown(
+                        work_state,
+                        affected,
+                        now + q_secs,
+                        "account_ineligible",
+                        now=now,
+                        group=None,
+                    )
+                    cds = work_state.get("account_cooldowns") or {}
+                    log(
+                        "ACCOUNT_INELIGIBLE_ISOLATED email=%s q=%ds source=%s"
+                        % (affected, q_secs, hit.get("source"))
+                    )
+                if stair_enabled:
+                    picked, picked_score, _, _, _ = pick_healthy_stair(
+                        stairs,
+                        exclude_email=affected,
+                        now=now,
+                        group=args.group,
+                        cooldowns=cds,
+                        require_upgrade=False,
+                        state=work_state,
+                    )
+                else:
+                    picked, picked_score, _ = pick_healthy(
+                        args.threshold,
+                        exclude_email=affected,
+                        now=now,
+                        group=args.group,
+                        cooldowns=cds,
+                        allow_fallback=False,
+                        state=work_state,
+                    )
+                if picked is not None:
+                    target_acct = picked
+                    decision = "account_ineligible_switch"
+                    note = hit.get("line_summary") or "检测到账号不可用/地区受限/资格校验失败，已隔离并切号"
+                    if not dry_run:
+                        ok, _res = switch_desktop_and_cli(
+                            picked,
+                            work_state,
+                            "account_ineligible",
+                            active_email,
+                            now=now,
+                            cli_only=cli_only,
+                            no_reload=args.no_reload,
+                            sync_cursor_flag=sync_cursor_flag,
+                            notify=not args.no_notify,
+                            force=args.force,
+                            extra_logs=extra_logs,
+                        )
+                        action = "switched" if ok else "error"
+                        if not ok:
+                            decision = "switch_failed"
+                            save_state(work_state)
+                        else:
+                            if hit.get("source") == "acp" and hit.get("acp_pid"):
+                                mark_acp_immediate_pid(
+                                    work_state,
+                                    hit.get("acp_pid"),
+                                    reason="active_acp_ineligible",
+                                    acct_email=affected,
+                                    now=now,
+                                )
+                            if stair_enabled:
+                                align_gemini_stage_on_enter(work_state, picked.get("email"), picked_score, stairs, now=now)
+                            record_auto_switch(work_state, now=now, no_notify=bool(getattr(args, "no_notify", False)))
+                            acp_reload_requested = True
+                            save_state(work_state)
+                else:
+                    decision = "pool_exhausted"
+                    note = "检测到账号不可用/地区受限/资格校验失败，但池中无其他未隔离健康账号"
+                    _log_pool_exhausted(work_state, args.group, active_email, note, now, dry_run)
+                    if not dry_run:
+                        work_state.pop("pending_switch", None)
+                        save_state(work_state)
         elif error_hits and (not cb_status["l1_open"]):
             if cli_only:
                 hit = error_hits[-1]
@@ -1530,6 +1703,12 @@ def evaluate_pool_once(
                     if error_hits and cb_status["l1_open"]:
                         decision = "circuit_breaker_l1_hold"
                         note = "L1 熔断生效中 (剩余 %ds)，暂停日志 429 快通道切号" % cb_status["l1_remaining_seconds"]
+                    elif stale_ineligible_hits:
+                        decision = "stale_account_ineligible_isolated"
+                        note = "旧账号日志检测到账号不可用/地区受限，已隔离旧号，不切当前号"
+                    elif unattributed_ineligible_hits:
+                        decision = "acp_ineligible_unattributed"
+                        note = "ACP 不可用日志缺少 applyAuthResult 身份证明，拒绝隔离或切号"
                     elif stale_acp_hits:
                         decision = "stale_acp_429_isolated"
                         note = "旧账号 ACP 会话 429，已刷新旧号冷却并标记旧 PID 立即回收，不切当前号"
