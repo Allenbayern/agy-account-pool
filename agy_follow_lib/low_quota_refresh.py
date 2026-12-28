@@ -22,11 +22,13 @@ from .config import (
     DEFAULT_LOW_QUOTA_REFRESH,
     account_alias,
     atomic_write_json,
+    extract_switch_epoch,
     get_paths,
     load_state,
     log,
     read_json,
     redact_text,
+    write_active_quota_snapshot,
 )
 from .model_entitlement import (
     is_account_entitlement_eligible,
@@ -558,7 +560,7 @@ class ActiveLowQuotaRefresher:
             return float(self.interval_seconds)
         return float(min(self.backoff_max_seconds, self.interval_seconds * (2 ** min(fails, 3))))
 
-    def maybe_trigger(self, acct, score, active_floor, now=None, async_run=True):
+    def maybe_trigger(self, acct, score, active_floor, now=None, async_run=True, group="gemini", *, cli_only=True, active_acct_checker=None):
         """Evaluate trigger condition for the active account only and spawn refresh if due."""
         if not self._is_enabled():
             return False
@@ -600,6 +602,18 @@ class ActiveLowQuotaRefresher:
         alias = account_alias(acct.get("email") or "")
         eff = score.get("effective_frac")
         eff_pct = (float(eff) * 100.0) if eff is not None else -1.0
+        start_state = load_state()
+        start_sw_epoch, _start_sw_ts = extract_switch_epoch(start_state)
+        expected_sw_epoch = 0.0 if start_sw_epoch is None else float(start_sw_epoch)
+        if active_acct_checker is not None:
+            _check_active = active_acct_checker
+        elif cli_only:
+            def _check_active():
+                return cli_identity()[0]
+        else:
+            def _check_active():
+                cur_acct, _r, _m = tools_active_account("classic")
+                return cur_acct.get("email") if isinstance(cur_acct, dict) else None
 
         def _worker():
             t0 = time.monotonic()
@@ -638,6 +652,31 @@ class ActiveLowQuotaRefresher:
                     "LOW_QUOTA_REFRESH ok acct=%s eff=%.1f%% dt=%dms next>=%ds (%s)"
                     % (alias, eff_pct, elapsed_ms, next_cd, info)
                 )
+                try:
+                    acct_path = os.path.join(get_paths()["ACCOUNTS_DIR"], aid + ".json")
+                    refreshed_acct = read_json(acct_path)
+                    if not isinstance(refreshed_acct, dict):
+                        refreshed_acct = acct
+                    refreshed_score = quota_score(refreshed_acct, now=finish_ts, group=group)
+                    g5h = (
+                        refreshed_score.get("w5h_frac")
+                        if normalize_group(group) == "gemini"
+                        else quota_score(refreshed_acct, now=finish_ts, group="gemini").get("w5h_frac")
+                    )
+                    write_active_quota_snapshot(
+                        refreshed_acct.get("email") or acct.get("email"),
+                        refreshed_score,
+                        work_state=None,
+                        now=finish_ts,
+                        source="quota_refresh",
+                        gemini_5h_frac=g5h,
+                        expected_active_acct=alias,
+                        expected_switch_epoch=expected_sw_epoch,
+                        active_acct_checker=_check_active,
+                        current_state_loader=load_state,
+                    )
+                except Exception as exc:
+                    log("WARN ACTIVE_QUOTA_SNAPSHOT_REFRESH_FAILED acct=%s err=%s" % (alias, redact_text(exc)))
             else:
                 log(
                     "LOW_QUOTA_REFRESH fail acct=%s eff=%.1f%% dt=%dms backoff=%ds (%s)"
@@ -679,8 +718,26 @@ class ActiveLowQuotaRefresher:
             stage = eval_result.get("active_stage")
             if eval_result.get("stair_enabled") and isinstance(stage, dict) and stage.get("floor") is not None:
                 active_floor = float(stage["floor"])
-        score = quota_score(acct, now_ts, getattr(args, "group", "gemini"), threshold=active_floor)
-        return self.maybe_trigger(acct, score, active_floor, now=now, async_run=async_run)
+        grp = getattr(args, "group", "gemini")
+        score = quota_score(acct, now_ts, grp, threshold=active_floor)
+        cli_only = bool(getattr(args, "cli_only", False))
+        source = getattr(args, "source", None) or "classic"
+        if cli_only:
+            checker = lambda: cli_identity()[0]
+        else:
+            def checker():
+                cur_acct, _r, _m = tools_active_account(source)
+                return cur_acct.get("email") if isinstance(cur_acct, dict) else None
+        return self.maybe_trigger(
+            acct,
+            score,
+            active_floor,
+            now=now,
+            async_run=async_run,
+            group=grp,
+            cli_only=cli_only,
+            active_acct_checker=checker,
+        )
 
     def maybe_trigger_post_5h_reset(self, args, eval_result=None, now=None, async_run=True):
         """Trigger at most one single-account refresh for active post-weekly-reset or non-active post-5h-reset."""

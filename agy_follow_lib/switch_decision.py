@@ -3,17 +3,20 @@
 
 import contextlib
 import copy
+import datetime as _dt
 import json
 import sys
 import time
 
 from .config import (
+    account_alias,
     DEFAULT_INELIGIBLE_QUARANTINE_SECONDS,
     DEFAULT_QUARANTINE_SECONDS,
     INELIGIBLE_CB_DEDUPE_SECONDS,
     MIN_QUARANTINE_SECONDS,
     MIN_SWITCH_INTERVAL_ERROR,
     MIN_SWITCH_INTERVAL_THRESHOLD,
+    CURSOR_ROLLBACK_GUARD_SECONDS,
     SAFE_TARGET_FLOOR,
     STAIR_BURN_THROUGH_SECONDS,
     STAIR_DEBOUNCE_SECONDS,
@@ -25,7 +28,9 @@ from .config import (
     is_work_lease_enabled,
     load_state,
     log,
+    redact_text,
     save_state,
+    write_active_quota_snapshot,
 )
 from .cooldown_policy import (
     _classify_delayed_prev_hit,
@@ -531,6 +536,145 @@ def _run_jit_cli_decision_locked(
     return trigger_reload
 
 
+def _has_explicit_switch_intent(work_state, active_email, now):
+    """Return True if an unexpired explicit manual switch intent targets active_email."""
+    if not isinstance(work_state, dict):
+        return False
+    active_low = (active_email or "").strip().lower()
+    if not active_low:
+        return False
+    intent = work_state.get("manual_switch_intent")
+    if not isinstance(intent, dict):
+        return False
+    intent_email = (intent.get("email") or "").strip().lower()
+    if not intent_email or intent_email != active_low:
+        return False
+    expires_at = intent.get("expires_at")
+    if expires_at is not None:
+        try:
+            return float(now) < float(expires_at)
+        except (TypeError, ValueError):
+            return False
+    ts = intent.get("ts")
+    if ts is not None:
+        try:
+            ttl = float(intent.get("ttl_seconds") or 300)
+            age = float(now) - float(ts)
+            return 0.0 <= age < max(0.0, ttl)
+        except (TypeError, ValueError):
+            return False
+    return False
+
+
+def _cursor_rollback_intent_flags(work_state, active_email, now):
+    """Return (is_manual_pin, is_explicit_intent) for active_email."""
+    if not isinstance(work_state, dict):
+        return False, False
+    active_low = (active_email or "").strip().lower()
+    if not active_low:
+        return False, False
+    pin_info = work_state.get("manual_pin")
+    is_pin = (
+        isinstance(pin_info, dict)
+        and (pin_info.get("email") or "").strip().lower() == active_low
+        and not _is_pin_expired(pin_info, now)
+    )
+    is_explicit = _has_explicit_switch_intent(work_state, active_low, now)
+    return is_pin, is_explicit
+
+
+def _audit_external_cred_change(
+    expected_email,
+    curr_email,
+    work_state,
+    *,
+    now,
+    in_guard_window,
+    guard_age_s,
+    is_manual_pin,
+    is_explicit_intent,
+    guard_blocked,
+    rollback_action=None,
+):
+    """Emit structured redacted audit log when active CLI credential changes externally."""
+    prev_low = (expected_email or "").strip().lower()
+    curr_low = (curr_email or "").strip().lower()
+    if not prev_low or not curr_low or prev_low == curr_low:
+        return False
+    last_sw = work_state.get("last_switch") if (isinstance(work_state, dict) and isinstance(work_state.get("last_switch"), dict)) else {}
+    last_to = (last_sw.get("to") or "").strip().lower()
+    payload = {
+        "prev": account_alias(prev_low),
+        "curr": account_alias(curr_low),
+        "ts": _dt.datetime.fromtimestamp(float(now), tz=_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "epoch": round(float(now), 3),
+        "in_guard_window": bool(in_guard_window),
+        "guard_age_s": None if guard_age_s is None else int(guard_age_s),
+        "manual_pin": bool(is_manual_pin),
+        "explicit_intent": bool(is_explicit_intent),
+        "guard_blocked": bool(guard_blocked),
+        "rollback_action": rollback_action,
+        "last_switch_to": account_alias(last_to) if last_to else None,
+        "last_switch_trigger": last_sw.get("trigger") or None,
+    }
+    log("EXTERNAL_CRED_CHANGE %s" % json.dumps(payload, ensure_ascii=False, sort_keys=True))
+    return True
+
+
+def _check_cursor_rollback_guard(
+    work_state,
+    active_acct,
+    active_score,
+    by_email,
+    cds,
+    group,
+    score_threshold,
+    now,
+):
+    """Protect a freshly switched healthy account from external CLI overwrite + cursor rollback."""
+    if not isinstance(work_state, dict) or active_acct is None:
+        return False, None, ""
+    last_sw = work_state.get("last_switch")
+    if not isinstance(last_sw, dict):
+        return False, None, ""
+    last_to = (last_sw.get("to") or "").strip().lower()
+    active_email = (active_acct.get("email") or "").strip().lower()
+    if not last_to or not active_email or last_to == active_email:
+        return False, None, ""
+    last_ts = float(work_state.get("last_switch_ts") or last_sw.get("ts") or 0)
+    age_s = float(now) - last_ts
+    if last_ts <= 0 or age_s < 0 or age_s >= float(CURSOR_ROLLBACK_GUARD_SECONDS):
+        return False, None, ""
+    is_pin, is_explicit = _cursor_rollback_intent_flags(work_state, active_email, now)
+    if is_pin or is_explicit:
+        return False, None, ""
+    to_acct = by_email.get(last_to)
+    if to_acct is None or not is_account_allowed(last_to) or not usable(to_acct):
+        return False, None, ""
+    if quarantine_left(cds, last_to, now, group=group) > 0:
+        return False, None, ""
+    if is_dual_model_gate_enabled() and not is_account_entitlement_eligible(work_state, last_to):
+        return False, None, ""
+    to_score = quota_score(to_acct, now=now, group=group, threshold=score_threshold)
+    if not to_score.get("known"):
+        return False, None, ""
+    to_eff = to_score.get("effective_frac")
+    active_eff = active_score.get("effective_frac") if isinstance(active_score, dict) else None
+    min_healthy = max(float(score_threshold or 0.0), float(SAFE_TARGET_FLOOR))
+    if to_eff is None or float(to_eff) <= min_healthy:
+        return False, None, ""
+    if active_eff is not None and float(active_eff) >= float(to_eff) - 0.05:
+        return False, None, ""
+    detail = "from=%s(eff=%s) kept=%s(eff=%s) age=%ds" % (
+        account_alias(active_email),
+        "n/a" if active_eff is None else ("%.1f%%" % (float(active_eff) * 100.0)),
+        account_alias(last_to),
+        "%.1f%%" % (float(to_eff) * 100.0),
+        int(age_s),
+    )
+    return True, to_acct, detail
+
+
 def _work_lease_hold_status(
     args,
     work_state,
@@ -977,6 +1121,24 @@ def evaluate_pool_once(
         gui_switch_handled = False
         pin_hold_handled = False
         pin_unlocked_now = False
+        rollback_restore_failed = False
+        ext_obs_prev = (work_state.get("last_observed_cli_email") or "").strip().lower()
+        ext_last_to = (last_sw.get("to") or "").strip().lower() if isinstance(last_sw, dict) else ""
+        ext_expected_cli = ext_obs_prev or ext_last_to
+        ext_cli_low = (cli_email or "").strip().lower()
+        ext_guard_age_s = (float(now) - float(last_ts)) if float(last_ts or 0) > 0 else None
+        ext_in_guard = bool(
+            ext_guard_age_s is not None
+            and 0.0 <= ext_guard_age_s < float(CURSOR_ROLLBACK_GUARD_SECONDS)
+        )
+        ext_is_pin, ext_is_explicit = _cursor_rollback_intent_flags(work_state, ext_cli_low, now)
+        ext_cli_changed = bool(
+            cli_only
+            and (not dry_run)
+            and ext_expected_cli
+            and ext_cli_low
+            and ext_cli_low != ext_expected_cli
+        )
 
         if (not cli_only) and desktop_acct is not None and desktop_email and (not schema_drift):
             prev_observed = (work_state.get("last_observed_desktop_email") or "").strip()
@@ -2010,6 +2172,21 @@ def evaluate_pool_once(
                     else:
                         decision = "pool_keep"
                     target_acct = active_acct
+                    if cli_only and sync_cursor_flag and active_acct is not None and dry_run:
+                        rb_block, rb_to_acct, rb_detail = _check_cursor_rollback_guard(
+                            work_state,
+                            active_acct,
+                            active_score,
+                            by_email,
+                            cds,
+                            args.group,
+                            score_threshold,
+                            now,
+                        )
+                        if rb_block and rb_to_acct is not None:
+                            decision = "cursor_rollback_blocked"
+                            target_acct = rb_to_acct
+                            note = "刚切换健康账号处于保护窗内，阻止游标回跳 (%s)" % rb_detail
                     if not dry_run:
                         work_state.pop("pending_switch", None)
                         if args.force and active_acct is not None:
@@ -2027,11 +2204,95 @@ def evaluate_pool_once(
                                 action = "error"
                                 note = res_cli.get("error") or "CLI 强制同步失败"
                         elif cli_only and sync_cursor_flag and active_acct is not None:
-                            sync_cursor(active_acct)
+                            rb_block, rb_to_acct, rb_detail = _check_cursor_rollback_guard(
+                                work_state,
+                                active_acct,
+                                active_score,
+                                by_email,
+                                cds,
+                                args.group,
+                                score_threshold,
+                                now,
+                            )
+                            if rb_block and rb_to_acct is not None:
+                                decision = "cursor_rollback_blocked"
+                                target_acct = rb_to_acct
+                                note = "刚切换健康账号处于保护窗内，阻止游标回跳 (%s)" % rb_detail
+                                log("CURSOR_ROLLBACK_BLOCKED %s" % rb_detail)
+                                try:
+                                    ok_rb, res_rb = _safe_sync_cli_only(
+                                        rb_to_acct,
+                                        active_email,
+                                        no_reload=args.no_reload,
+                                        sync_cursor_flag=True,
+                                        force=True,
+                                    )
+                                except Exception as exc:
+                                    ok_rb = False
+                                    res_rb = {"error": redact_text(exc)}
+                                if ok_rb:
+                                    action = "cli_restored"
+                                    work_state["last_observed_cli_email"] = rb_to_acct.get("email")
+                                    state_dirty = True
+                                else:
+                                    rollback_restore_failed = True
+                                    err_msg = redact_text((res_rb or {}).get("error") or "restore_failed")
+                                    action = "error"
+                                    note = "刚切换健康账号处于保护窗内，阻止游标回跳但恢复失败 (%s, error=%s)" % (rb_detail, err_msg)
+                                    log("CURSOR_ROLLBACK_RESTORE_FAILED %s error=%s" % (rb_detail, err_msg))
+                            else:
+                                sync_cursor(active_acct)
                         save_state(work_state)
+
+        if not dry_run:
+            if ext_cli_changed:
+                rb_act = action if decision == "cursor_rollback_blocked" else None
+                _audit_external_cred_change(
+                    ext_expected_cli,
+                    cli_email,
+                    work_state,
+                    now=now,
+                    in_guard_window=ext_in_guard,
+                    guard_age_s=ext_guard_age_s,
+                    is_manual_pin=ext_is_pin,
+                    is_explicit_intent=ext_is_explicit,
+                    guard_blocked=(decision == "cursor_rollback_blocked"),
+                    rollback_action=rb_act,
+                )
+            if cli_only and (not rollback_restore_failed):
+                obs_target = None
+                if action in ("switched", "cli_restored") and target_acct is not None:
+                    obs_target = target_acct.get("email")
+                elif cli_email:
+                    obs_target = cli_email
+                if obs_target and (work_state.get("last_observed_cli_email") or "").strip().lower() != obs_target.strip().lower():
+                    work_state["last_observed_cli_email"] = obs_target
+                    state_dirty = True
+                    saved_in_eval = False
 
         if state_dirty and not dry_run and not saved_in_eval:
             save_state(work_state)
+
+        if not dry_run:
+            if action in ("switched", "cli_restored") and target_acct is not None:
+                snap_acct = target_acct
+                snap_score = quota_score(target_acct, now=now, group=args.group, threshold=score_threshold)
+            else:
+                snap_acct = active_acct
+                snap_score = active_score
+            if snap_acct is not None and snap_score.get("effective_frac") is not None:
+                if normalize_group(args.group) == "gemini":
+                    snap_g5h = snap_score.get("w5h_frac")
+                else:
+                    snap_g5h = quota_score(snap_acct, now=now, group="gemini", threshold=score_threshold).get("w5h_frac")
+                write_active_quota_snapshot(
+                    snap_acct.get("email"),
+                    snap_score,
+                    work_state=work_state,
+                    now=now,
+                    source="pool_eval",
+                    gemini_5h_frac=snap_g5h,
+                )
 
     want_email = target_acct.get("email") if target_acct else None
     if cli_only:

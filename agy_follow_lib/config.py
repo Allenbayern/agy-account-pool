@@ -69,6 +69,7 @@ WEEKLY_RESET_SWITCH_MIN_ADVANTAGE_SECONDS = int(
 # 任何切换目标都必须严格高于 max(阶梯下限, 本安全下限)，否则宁可 HOLD 并记 pool_exhausted。
 # 2026-12-11 用户裁决：下限取 5%（2% 只够跑一轮，5% 才留得住一次完整改稿）。
 SAFE_TARGET_FLOOR = float(os.environ.get("AGY_SAFE_TARGET_FLOOR", "0.05"))
+CURSOR_ROLLBACK_GUARD_SECONDS = int(os.environ.get("AGY_CURSOR_ROLLBACK_GUARD_SECONDS", "180"))
 
 _REDACT_RE = re.compile(
     r"(ya29\.[A-Za-z0-9._-]+|1//[A-Za-z0-9._-]+|eyJ[A-Za-z0-9._-]+|"
@@ -96,8 +97,8 @@ DEFAULT_ACP_RELOAD = {
 
 DEFAULT_LOW_QUOTA_REFRESH = {
     "enabled": True,
-    "threshold": 0.25,
-    "interval_seconds": 150,
+    "threshold": 0.30,
+    "interval_seconds": 60,
     "backoff_max_seconds": 900,
     "timeout_seconds": 20.0,
     "api_base": "http://127.0.0.1:8045",
@@ -175,6 +176,11 @@ def get_paths():
         "DESKTOP_LS_LOG": _env_path("AGY_DESKTOP_LS_LOG", "DESKTOP_LS_LOG", default_ls_log),
         "CLI_LOG_DIR": _env_path("AGY_CLI_LOG_DIR", "CLI_LOG_DIR", os.path.join(cli_dir, "log")),
         "LOG_PATH": _env_path("AGY_FOLLOW_LOG_PATH", "LOG_PATH", default_log_path),
+        "ACTIVE_QUOTA_SNAPSHOT_PATH": _env_path(
+            "AGY_ACTIVE_QUOTA_SNAPSHOT_PATH",
+            "ACTIVE_QUOTA_SNAPSHOT_PATH",
+            os.path.join(os.path.dirname(default_log_path), "active-quota-snapshot.json"),
+        ),
         "AT_BIN": _env_path("AGY_AT_BIN", "AT_BIN", os.path.join(home, ".local", "bin", "antigravity-tools")),
         "LOCK_PATH": _env_path("AGY_LOCK_PATH", "LOCK_PATH", os.path.join(cache_dir, "agy-follow.lock")),
         "STATE_PATH": (state_path := _env_path("AGY_STATE_PATH", "STATE_PATH", os.path.join(cache_dir, "agy-follow-state.json"))),
@@ -621,6 +627,243 @@ def save_state(state):
         atomic_write_json(get_paths()["STATE_PATH"], state)
     except OSError:
         pass
+
+
+def _clamp_unit_float(val):
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    if f != f or f == float("inf") or f == float("-inf"):
+        return None
+    return round(max(0.0, min(1.0, f)), 4)
+
+
+def _format_iso_utc(epoch):
+    return _dt.datetime.fromtimestamp(float(epoch), tz=_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+_SNAPSHOT_WRITE_LOCK = threading.Lock()
+
+
+def _normalize_acct_alias(val):
+    raw_id = str(val or "").strip().lower()
+    if not raw_id:
+        return ""
+    if "@" not in raw_id and raw_id.startswith("acct-") and len(raw_id) >= 9:
+        return raw_id
+    return account_alias(raw_id)
+
+
+def _parse_nonneg_epoch(val):
+    if val is None or isinstance(val, bool):
+        return 0.0
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return 0.0
+    if f <= 0.0 or f != f or f == float("inf"):
+        return 0.0
+    return round(f, 3)
+
+
+def extract_switch_epoch(work_state):
+    """Extract normalized (switch_epoch, switch_ts) from a follow-state dict."""
+    if not isinstance(work_state, dict):
+        return None, None
+    last_sw = work_state.get("last_switch") if isinstance(work_state.get("last_switch"), dict) else {}
+    sw_a = _parse_nonneg_epoch(work_state.get("last_switch_ts"))
+    sw_b = _parse_nonneg_epoch(last_sw.get("ts"))
+    sw_f = max(sw_a, sw_b)
+    if sw_f > 0.0:
+        return sw_f, _format_iso_utc(sw_f)
+    return None, None
+
+
+@contextmanager
+def _snapshot_file_lock(target_path):
+    lock_path = "%s.lock" % os.path.abspath(str(target_path))
+    os.makedirs(os.path.dirname(lock_path), exist_ok=True)
+    with _SNAPSHOT_WRITE_LOCK:
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(fd)
+
+
+def write_active_quota_snapshot(
+    active_email,
+    score,
+    work_state=None,
+    *,
+    now=None,
+    source="pool_eval",
+    path=None,
+    gemini_5h_frac=None,
+    expected_active_acct=None,
+    expected_switch_epoch=None,
+    active_acct_checker=None,
+    current_state_loader=None,
+):
+    """Atomically write redacted active account quota snapshot (mode 0600) with generation guard."""
+    active_acct = _normalize_acct_alias(active_email)
+    if not active_acct or "@" in active_acct:
+        return None
+
+    score_dict = score if isinstance(score, dict) else {}
+    eff_val = _clamp_unit_float(score_dict.get("effective_frac"))
+    if eff_val is None:
+        return None
+
+    if gemini_5h_frac is not None:
+        g5h_val = _clamp_unit_float(gemini_5h_frac)
+    else:
+        gname = str(score_dict.get("group_name") or "").strip().lower()
+        g5h_val = _clamp_unit_float(score_dict.get("w5h_frac")) if gname.startswith("gemini") else None
+
+    now_ts = float(time.time() if now is None else now)
+    sampled_epoch = round(now_ts, 3)
+    sampled_at = _format_iso_utc(now_ts)
+    src_label = str(source or "pool_eval")
+    target = path or get_paths()["ACTIVE_QUOTA_SNAPSHOT_PATH"]
+    guarded = (
+        expected_active_acct is not None
+        or expected_switch_epoch is not None
+        or active_acct_checker is not None
+        or current_state_loader is not None
+    )
+
+    try:
+        lock_ctx = _snapshot_file_lock(target)
+        with lock_ctx:
+            existing = read_json(target)
+            existing_sw_epoch = 0.0
+            existing_active_acct = ""
+            existing_sampled_epoch = 0.0
+            if isinstance(existing, dict) and existing.get("schema_version") == 1:
+                existing_sw_epoch = _parse_nonneg_epoch(existing.get("switch_epoch"))
+                existing_active_acct = _normalize_acct_alias(existing.get("active_acct"))
+                existing_sampled_epoch = _parse_nonneg_epoch(existing.get("sampled_epoch"))
+
+            if guarded:
+                if expected_active_acct is not None:
+                    exp_alias = _normalize_acct_alias(expected_active_acct)
+                    if not exp_alias or active_acct != exp_alias:
+                        log(
+                            "SNAPSHOT_STALE_REFRESH_DROPPED reason=active_acct_mismatch "
+                            "acct=%s expected=%s source=%s" % (active_acct, exp_alias or "none", src_label)
+                        )
+                        return None
+
+                if active_acct_checker is not None:
+                    try:
+                        live_raw = active_acct_checker()
+                    except Exception:
+                        live_raw = None
+                    live_alias = _normalize_acct_alias(live_raw)
+                    if not live_alias:
+                        log(
+                            "SNAPSHOT_STALE_REFRESH_DROPPED reason=active_acct_unknown "
+                            "acct=%s source=%s" % (active_acct, src_label)
+                        )
+                        return None
+                    if live_alias != active_acct:
+                        log(
+                            "SNAPSHOT_STALE_REFRESH_DROPPED reason=active_acct_changed "
+                            "acct=%s current=%s source=%s" % (active_acct, live_alias, src_label)
+                        )
+                        return None
+
+                loader = current_state_loader if current_state_loader is not None else load_state
+                try:
+                    cur_state = loader()
+                except Exception:
+                    cur_state = None
+                cur_sw_epoch, cur_sw_ts = extract_switch_epoch(cur_state)
+                cur_sw_val = float(cur_sw_epoch or 0.0)
+                if expected_switch_epoch is not None:
+                    exp_sw_val = _parse_nonneg_epoch(expected_switch_epoch)
+                    if cur_sw_val > exp_sw_val + 1e-6:
+                        log(
+                            "SNAPSHOT_STALE_REFRESH_DROPPED reason=switch_epoch_advanced "
+                            "acct=%s exp_sw=%.3f cur_sw=%.3f source=%s"
+                            % (active_acct, exp_sw_val, cur_sw_val, src_label)
+                        )
+                        return None
+                    if cur_sw_val + 1e-6 < exp_sw_val:
+                        log(
+                            "SNAPSHOT_STALE_REFRESH_DROPPED reason=switch_epoch_regressed "
+                            "acct=%s exp_sw=%.3f cur_sw=%.3f source=%s"
+                            % (active_acct, exp_sw_val, cur_sw_val, src_label)
+                        )
+                        return None
+                    if existing_sw_epoch > exp_sw_val + 1e-6:
+                        log(
+                            "SNAPSHOT_STALE_REFRESH_DROPPED reason=snapshot_epoch_newer "
+                            "acct=%s exp_sw=%.3f snap_sw=%.3f source=%s"
+                            % (active_acct, exp_sw_val, existing_sw_epoch, src_label)
+                        )
+                        return None
+                sw_epoch, sw_ts = cur_sw_epoch, cur_sw_ts
+            else:
+                sw_epoch, sw_ts = extract_switch_epoch(work_state)
+
+            cand_sw_val = float(sw_epoch or 0.0)
+            if existing_sw_epoch > 0.0 and cand_sw_val + 1e-6 < existing_sw_epoch:
+                log(
+                    "SNAPSHOT_STALE_REFRESH_DROPPED reason=snapshot_epoch_newer "
+                    "acct=%s cand_sw=%.3f snap_sw=%.3f source=%s"
+                    % (active_acct, cand_sw_val, existing_sw_epoch, src_label)
+                )
+                return None
+            if existing_sw_epoch > 0.0 and abs(cand_sw_val - existing_sw_epoch) <= 1e-6:
+                if src_label == "quota_refresh" and existing_active_acct and active_acct != existing_active_acct:
+                    log(
+                        "SNAPSHOT_STALE_REFRESH_DROPPED reason=snapshot_acct_changed "
+                        "acct=%s snap_acct=%s sw=%.3f source=%s"
+                        % (active_acct, existing_active_acct, existing_sw_epoch, src_label)
+                    )
+                    return None
+                if (
+                    (guarded or src_label == "quota_refresh")
+                    and existing_sampled_epoch > 0.0
+                    and sampled_epoch + 1e-6 < existing_sampled_epoch
+                ):
+                    log(
+                        "SNAPSHOT_STALE_REFRESH_DROPPED reason=sampled_epoch_older "
+                        "acct=%s sampled=%.3f snap_sampled=%.3f source=%s"
+                        % (active_acct, sampled_epoch, existing_sampled_epoch, src_label)
+                    )
+                    return None
+
+            payload = {
+                "schema_version": 1,
+                "active_acct": active_acct,
+                "effective_frac": eff_val,
+                "gemini_5h_frac": g5h_val,
+                "sampled_at": sampled_at,
+                "sampled_epoch": sampled_epoch,
+                "switch_ts": sw_ts,
+                "switch_epoch": sw_epoch,
+                "source": src_label,
+            }
+            encoded = json.dumps(payload, ensure_ascii=False)
+            if "@" in encoded:
+                raise ValueError("Refusing to write active quota snapshot containing '@'")
+
+            atomic_write_json(target, payload, mode=0o600)
+    except OSError as exc:
+        log("WARN ACTIVE_QUOTA_SNAPSHOT_WRITE_FAILED err=%s" % redact_text(exc))
+        return None
+    return payload
 
 
 _LOCK_TLS = threading.local()
