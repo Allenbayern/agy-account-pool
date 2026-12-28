@@ -465,6 +465,81 @@ class TestAccountIneligibleHandling(unittest.TestCase):
             pl_tmpl = fh.read()
         self.assertIn("{{HOME}}/.gemini/antigravity-cli/log/cli-*.log", pl_tmpl)
 
+    def test_8_transient_fetch_available_models_eof_ignored(self):
+        eof_line = (
+            'E1226 17:34:28.608116 1 printmode.go:318] Print mode: eligibility check failed: '
+            'Eligibility check failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels": EOF'
+        )
+        self.assertFalse(monitor.is_account_ineligible_line(eof_line, source="cli"))
+        self.assertFalse(
+            monitor.is_account_ineligible_line(
+                'E1226 17:34:28.608116 1 printmode.go:318] Print mode: eligibility check failed: connection reset by peer',
+                source="cli",
+            )
+        )
+        self.assertFalse(
+            monitor.is_account_ineligible_line(
+                'E1226 17:34:28.608116 1 printmode.go:318] Print mode: eligibility check failed: unexpected EOF',
+                source="cli",
+            )
+        )
+
+    def test_9_same_ineligible_account_burst_debounced_and_does_not_trip_l1(self):
+        now = int(time.time())
+        bad = _acct("id-bad", "bad@example.com", w5h=1.0, weekly=1.0, gem_pct=100, now=now)
+        good = _acct("id-good", "good@example.com", w5h=0.9, weekly=0.9, gem_pct=90, now=now)
+        state = {}
+
+        def _hit(ts):
+            return {
+                "kind": "account_ineligible",
+                "source": "cli",
+                "path": f"/x/cli-{ts}.log",
+                "log_email": "bad@example.com",
+                "line_summary": REAL_INELIGIBLE_WARN,
+                "reset_secs": None,
+                "detected_at": ts,
+            }
+
+        self._seed([bad, good], cli_email="bad@example.com")
+        r0 = engine.evaluate_pool_once(self._args(), state, now=now, dry_run=False, pre_hits=[_hit(now)])
+        self.assertEqual(r0["decision"], "account_ineligible_switch")
+        self.assertEqual(switcher.cli_identity()[0], "good@example.com")
+
+        self._seed([bad, good], cli_email="bad@example.com")
+        r1 = engine.evaluate_pool_once(self._args(), state, now=now + 6, dry_run=False, pre_hits=[_hit(now + 6)])
+        self.assertEqual(r1["decision"], "error_cooldown")
+
+        # t=25 (25s >= 15s): re-syncs bad -> good without tripping L1
+        self._seed([bad, good], cli_email="bad@example.com")
+        r25 = engine.evaluate_pool_once(self._args(), state, now=now + 25, dry_run=False, pre_hits=[_hit(now + 25)])
+        self.assertEqual(r25["decision"], "account_ineligible_switch")
+        self.assertEqual(switcher.cli_identity()[0], "good@example.com")
+
+        # t=37 (12s < 15s since t=25): debounced again
+        self._seed([bad, good], cli_email="bad@example.com")
+        r37 = engine.evaluate_pool_once(self._args(), state, now=now + 37, dry_run=False, pre_hits=[_hit(now + 37)])
+        self.assertEqual(r37["decision"], "error_cooldown")
+
+        # t=45 (20s >= 15s since t=25, still within 120s dedupe window): re-syncs without tripping L1
+        self._seed([bad, good], cli_email="bad@example.com")
+        r45 = engine.evaluate_pool_once(self._args(), state, now=now + 45, dry_run=False, pre_hits=[_hit(now + 45)])
+        self.assertEqual(r45["decision"], "account_ineligible_switch")
+        self.assertEqual(switcher.cli_identity()[0], "good@example.com")
+
+        cb = cooldown_policy.get_circuit_breaker_status(state, now=now + 45)
+        self.assertFalse(cb["l1_open"])
+        self.assertEqual(cb["recent_auto_switches"], 1)
+
+        bad2 = _acct("id-bad2", "bad2@example.com", w5h=0.95, weekly=0.95, gem_pct=95, now=now)
+        self._seed([bad, bad2, good], cli_email="bad2@example.com")
+        h2 = _hit(now + 65)
+        h2["log_email"] = "bad2@example.com"
+        r_b2 = engine.evaluate_pool_once(self._args(), state, now=now + 65, dry_run=False, pre_hits=[h2])
+        self.assertEqual(r_b2["decision"], "account_ineligible_switch")
+        cb2 = cooldown_policy.get_circuit_breaker_status(state, now=now + 65)
+        self.assertEqual(cb2["recent_auto_switches"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

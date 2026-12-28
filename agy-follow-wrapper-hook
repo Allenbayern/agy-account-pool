@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """给 agy-swap 的包装器 ~/.gemini/bin/agy 打一个幂等钩子，让每次调用 agy 前
-先跑一次 agy-account-follow --apply --mode pool --jit（Just-In-Time 非阻塞对齐 CLI 凭据）。
+先跑一次 agy-account-follow --apply --mode pool --cli-only --jit（Just-In-Time 非阻塞对齐 CLI 凭据）。
 
 用法:
   agy-follow-wrapper-hook --status    # 看是否已打钩且为最新版
@@ -30,7 +30,7 @@ agy_follow_sync() {{
   if [ "${{AGY_FOLLOW_SKIP:-0}}" = "1" ]; then return 0; fi
   _follow="${{AGY_FOLLOW_BIN:-$HOME/.local/bin/agy-account-follow}}"
   if [ -x "$_follow" ]; then
-    "$_follow" --apply --mode "${{AGY_FOLLOW_MODE:-pool}}" --jit >/dev/null 2>&1 || true
+    "$_follow" --apply --mode "${{AGY_FOLLOW_MODE:-pool}}" --cli-only --jit >/dev/null 2>&1 || true
   fi
 }}
 {end}

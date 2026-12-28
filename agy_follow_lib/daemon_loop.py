@@ -14,8 +14,10 @@ import sys
 import time
 import traceback
 
+from .auth_guard import handle_auth_recover
 from .config import (
     DEFAULT_MANUAL_PIN_TTL_SECONDS,
+    DEFAULT_QUARANTINE_SECONDS,
     STAIR_BURN_THROUGH_SECONDS,
     acquire_lock,
     emit_failure_alert,
@@ -31,6 +33,7 @@ from .config import (
 from .action_audit import DEFAULT_INTERVAL as AUDIT_DEFAULT_INTERVAL
 from .action_audit import ActionAuditor
 from .cooldown_policy import _is_pin_expired, clear_circuit_breaker
+from .low_quota_refresh import ActiveLowQuotaRefresher
 from .model_entitlement import (
     is_account_entitlement_eligible,
     summarize_pool_entitlements,
@@ -144,8 +147,15 @@ def run_watch(args):
 
     watch_stairs = parse_stair_thresholds(getattr(args, "stair_thresholds", None), group=args.group)
     stairs_str = ",".join("%.2f" % x for x in watch_stairs) if watch_stairs else "off"
+    lr_cfg = get_effective_policy().get("low_quota_refresh") or {}
+    low_refresher = ActiveLowQuotaRefresher(lr_cfg)
+    lr_label = "%s@<=%.2f/%ds" % (
+        "on" if low_refresher._is_enabled() else "off",
+        low_refresher.threshold,
+        low_refresher.interval_seconds,
+    )
     log(
-        "WATCH 启动 (mode=%s, cli_only=%s, threshold=%.2f, stairs=%s, poll=%.1fs, quota_poll=%.1fs, extra_logs=%d)"
+        "WATCH 启动 (mode=%s, cli_only=%s, threshold=%.2f, stairs=%s, poll=%.1fs, quota_poll=%.1fs, extra_logs=%d, low_refresh=%s)"
         % (
             args.mode,
             cli_only,
@@ -154,6 +164,7 @@ def run_watch(args):
             args.poll_seconds,
             args.quota_poll_seconds,
             len(extra_logs),
+            lr_label,
         )
     )
 
@@ -186,6 +197,7 @@ def run_watch(args):
     init_trigger_reload = bool(init_res.get("action") == "switched" or init_res.get("acp_reload_requested"))
     if init_trigger_reload:
         trigger_acp_reload_async()
+    low_refresher.maybe_trigger_for_active(args, eval_result=init_res, now=time.time())
 
     last_full_ts = time.time()
     last_sig = _pool_mtime_signature(paths)
@@ -263,6 +275,7 @@ def run_watch(args):
                     trigger_reload = bool(res.get("action") == "switched" or res.get("acp_reload_requested"))
                     last_full_ts = now
                     flags["wake"] = False
+                    low_refresher.maybe_trigger_for_active(args, eval_result=res, now=now)
                 if trigger_reload:
                     trigger_acp_reload_async()
                 if auditor is not None and (now - last_audit_ts) >= audit_interval:
@@ -431,6 +444,32 @@ def _handle_verify_models(v_args):
                 )
             )
     return rc
+
+
+def _build_auth_recover_parser():
+    pol = get_effective_policy()
+    ap = argparse.ArgumentParser(
+        prog="agy-account-follow auth-recover",
+        description="本体 401/UNAUTHENTICATED/invalid_grant/Authentication expired 安全自动切号（不重放任务、不换模型、不落敏感信息）",
+    )
+    ap.add_argument("--print-alias", action="store_true", help="仅打印当前 CLI 账号脱敏别名（acct-<sha8>）")
+    ap.add_argument("--cli-only", action="store_true", default=True, help="纯 CLI 模式（默认开启）")
+    ap.add_argument("--exit-code", type=int, default=0, help="本体 CLI 退出码（0 不触发）")
+    ap.add_argument("--expected-current", default="", help="防双跳：当前账号邮箱不匹配则返回 already_rotated")
+    ap.add_argument("--expected-alias", default="", help="防双跳：当前账号脱敏别名不匹配则返回 already_rotated")
+    ap.add_argument("--since", type=float, default=None, help="本次 CLI 启动时间戳（扫描此后的本体 cli-*.log）")
+    ap.add_argument("--stderr-file", default="", help="临时 stderr 文件路径（仅读前 256KiB，绝不落盘原文）")
+    ap.add_argument("--stderr-stdin", action="store_true", help="从 stdin 读取 stderr（仅读前 256KiB）")
+    ap.add_argument("--verify-mode", choices=["auto", "never"], default="auto", help="切号前只读核验本体登录状态（默认 auto）")
+    ap.add_argument("--cooldown-seconds", type=int, default=DEFAULT_QUARANTINE_SECONDS, help="原号冷却秒数")
+    ap.add_argument("--group", default=pol["group"], help="额度分组（默认 gemini）")
+    ap.add_argument("--threshold", type=float, default=pol["threshold"], help="健康门槛阈值")
+    ap.add_argument("--stair-thresholds", default=pol["stair_thresholds"], help="Gemini 阶梯水位（传 off 关闭）")
+    ap.add_argument("--no-reload", action="store_true", help="不触发 hub/ACP 重载")
+    ap.add_argument("--no-notify", action="store_true", default=True, help="关闭桌面系统通知（默认开启）")
+    ap.add_argument("--dry-run", action="store_true", help="仅判定不执行切号")
+    ap.add_argument("--json", action="store_true", help="输出脱敏 JSON 结果")
+    return ap
 
 
 def _build_quota_parser():
@@ -702,6 +741,10 @@ def main(argv=None):
     if argv_list and argv_list[0] == "verify-models":
         v_args = _build_verify_models_parser().parse_args(argv_list[1:])
         return _handle_verify_models(v_args)
+
+    if argv_list and argv_list[0] == "auth-recover":
+        ar_args = _build_auth_recover_parser().parse_args(argv_list[1:])
+        return handle_auth_recover(ar_args)
 
     ap = build_parser()
     args = ap.parse_args(argv_list)

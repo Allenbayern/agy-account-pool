@@ -1954,7 +1954,12 @@ class TestAgyAccountPool(unittest.TestCase):
         injected = hook_mod._inject_hook(sample_wrapper)
         self.assertIsNotNone(injected)
         self.assertIn('*" --hub "*|*" remote-control serve "*)', injected)
+        self.assertIn('--apply --mode "${AGY_FOLLOW_MODE:-pool}" --cli-only --jit', injected)
         self.assertTrue(hook_mod.is_hook_current(injected))
+
+        # Old hooked wrapper (without --cli-only) must be flagged non-current
+        old_no_cli_only = injected.replace(" --cli-only --jit", " --jit")
+        self.assertFalse(hook_mod.is_hook_current(old_no_cli_only))
 
         # Old hooked wrapper (without remote-control serve) must be flagged non-current
         old_hooked = injected.replace('*" --hub "*|*" remote-control serve "*)', '*" --hub "*)')

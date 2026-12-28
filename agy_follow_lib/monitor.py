@@ -84,6 +84,19 @@ _INELIGIBLE_IGNORE_MARKERS = (
     "deadline exceeded",
     "context canceled",
     "loadcodeassist",
+    "fetchavailablemodels",
+    "fetchuserinfo",
+    "retrieveuserquota",
+    ": eof",
+    "unexpected eof",
+    "connection reset by peer",
+    "broken pipe",
+    "server closed idle connection",
+    "http2: ",
+    "temporary failure",
+    "service unavailable",
+    "bad gateway",
+    "gateway timeout",
     "reconcile_summaries.go",
     "rpcs_plugin_auth.go",
     "updates.go:",
@@ -495,6 +508,9 @@ def scan_logs_for_events(
                     hit["log_email"] = acp_email
                     hit["log_acct"] = account_alias(acp_email) if acp_email else None
                     hit["acp_pid"] = acp_pid
+                elif source == "cli" and acp_email:
+                    hit["log_email"] = acp_email
+                    hit["log_acct"] = account_alias(acp_email)
                 hits.append(hit)
 
     _prune_cursors(cursors, [p for _, p in targets])

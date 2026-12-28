@@ -27,6 +27,9 @@ DEFAULT_QUARANTINE_SECONDS = 1800
 DEFAULT_INELIGIBLE_QUARANTINE_SECONDS = int(
     os.environ.get("AGY_INELIGIBLE_QUARANTINE_SECONDS", str(24 * 3600))
 )
+INELIGIBLE_CB_DEDUPE_SECONDS = int(
+    os.environ.get("AGY_INELIGIBLE_CB_DEDUPE_SECONDS", "120")
+)
 MIN_QUARANTINE_SECONDS = 300
 MAX_QUARANTINE_SECONDS = 8 * 86400
 LOG_MAX_BYTES = 2 * 1024 * 1024
@@ -84,6 +87,15 @@ DEFAULT_ACP_RELOAD = {
     "command": "",
     "idle_seconds": 45,
     "max_idle_kills_per_run": 2,
+}
+
+DEFAULT_LOW_QUOTA_REFRESH = {
+    "enabled": True,
+    "threshold": 0.25,
+    "interval_seconds": 150,
+    "backoff_max_seconds": 900,
+    "timeout_seconds": 20.0,
+    "api_base": "http://127.0.0.1:8045",
 }
 
 DEFAULT_DUAL_MODEL_GATE = {
@@ -306,6 +318,34 @@ def get_effective_policy(user_cfg=None):
     if env_dg is not None and env_dg.strip() != "":
         dual_gate["enabled"] = env_dg.strip().lower() not in ("0", "false", "off", "no")
 
+    low_refresh = dict(DEFAULT_LOW_QUOTA_REFRESH)
+    raw_lr = cfg.get("low_quota_refresh")
+    if isinstance(raw_lr, dict):
+        if "enabled" in raw_lr and raw_lr["enabled"] is not None:
+            low_refresh["enabled"] = bool(raw_lr["enabled"])
+        if raw_lr.get("threshold") is not None:
+            try:
+                low_refresh["threshold"] = max(0.0, min(1.0, float(raw_lr["threshold"])))
+            except (TypeError, ValueError):
+                pass
+        for k in ("interval_seconds", "backoff_max_seconds"):
+            if raw_lr.get(k) is not None:
+                try:
+                    low_refresh[k] = max(30, int(raw_lr[k]))
+                except (TypeError, ValueError):
+                    pass
+        if raw_lr.get("timeout_seconds") is not None:
+            try:
+                low_refresh["timeout_seconds"] = max(1.0, float(raw_lr["timeout_seconds"]))
+            except (TypeError, ValueError):
+                pass
+        if isinstance(raw_lr.get("api_base"), str) and raw_lr["api_base"].strip():
+            low_refresh["api_base"] = raw_lr["api_base"].strip().rstrip("/")
+    if os.environ.get("AGY_NO_LOW_QUOTA_REFRESH") == "1":
+        low_refresh["enabled"] = False
+    if os.environ.get("AGY_LOW_QUOTA_REFRESH_API_BASE"):
+        low_refresh["api_base"] = os.environ["AGY_LOW_QUOTA_REFRESH_API_BASE"].strip().rstrip("/")
+
     return {
         "group": group,
         "threshold": threshold,
@@ -318,6 +358,7 @@ def get_effective_policy(user_cfg=None):
         "acp_reload": acp_reload,
         "alert_command": alert_command,
         "dual_model_gate": dual_gate,
+        "low_quota_refresh": low_refresh,
     }
 
 
