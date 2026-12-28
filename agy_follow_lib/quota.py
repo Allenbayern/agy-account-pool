@@ -2,12 +2,17 @@
 """Account pool loading, whitelist checks, dual-layer quota scoring, and quarantine."""
 
 import datetime as _dt
+import math
 import os
 import re
 import time
 
 from .config import (
     DEFAULT_QUARANTINE_SECONDS,
+    FALSE_429_HEALTHY_FLOOR,
+    FALSE_429_MIN_BLOCK_SECONDS,
+    FALSE_429_MIN_OBSERVE_SECONDS,
+    FALSE_429_MIN_OBS_GAP_SECONDS,
     MAX_QUARANTINE_SECONDS,
     MIN_QUARANTINE_SECONDS,
     SAFE_TARGET_FLOOR,
@@ -17,11 +22,22 @@ from .config import (
     STAIR_RECOVERY_EFF_JUMP,
     STAIR_RECOVERY_RESET_ADVANCE_SECONDS,
     STALE_SECONDS,
+    account_alias,
     get_paths,
     is_account_allowed,
     load_state,
+    log,
     read_json,
 )
+
+FALSE_429_REASON_WHITELIST = frozenset({
+    "quota_error_429",
+    "quota_error_429_stale_acp",
+    "quota_error_429_stale_cli",
+    "quota_429",
+    "log_429",
+})
+_VALID_RESET_SOURCES = frozenset({"explicit_429", "observed_zero", "inferred"})
 from .model_entitlement import (
     is_account_entitlement_eligible,
     is_dual_model_gate_enabled,
@@ -309,6 +325,94 @@ def _models_limiting_reset(quota, group="gemini", now=None, observed_ts=0):
     return max(limiting_resets)
 
 
+def extract_raw_5h_reset_snapshot(acct, group="gemini"):
+    """Extract raw, UNPROJECTED same-bucket 5h and weekly snapshots for group.
+
+    Strictly uses each bucket's own valid positive finite observed_at (ms).
+    Never falls back to quota.last_updated so unrelated bucket updates cannot
+    masquerade as fresh evidence for a missing/stale bucket.
+    """
+    quota = (acct or {}).get("quota") or {}
+    chosen = select_group(quota, group)
+    h5_buckets = []
+    wk_buckets = []
+    if isinstance(chosen, dict):
+        for b in (chosen.get("buckets") or []):
+            if not isinstance(b, dict):
+                continue
+            win = b.get("window")
+            if win not in ("5h", "weekly"):
+                continue
+            frac = b.get("remaining_fraction")
+            if not isinstance(frac, (int, float)) or isinstance(frac, bool) or not math.isfinite(frac):
+                continue
+            obs = b.get("observed_at")
+            if (
+                isinstance(obs, (int, float))
+                and not isinstance(obs, bool)
+                and math.isfinite(obs)
+                and float(obs) > 0.0
+            ):
+                obs_ts = float(obs) / 1000.0
+            else:
+                obs_ts = 0.0
+            rts = parse_iso_utc(b.get("reset_time"))
+            entry = (float(frac), float(obs_ts), rts)
+            if win == "5h":
+                h5_buckets.append(entry)
+            else:
+                wk_buckets.append(entry)
+    # Pick the worst (lowest frac, tie-break earliest reset_time) single bucket so
+    # frac, observed_at, and reset_time strictly come from the SAME bucket.
+    best_h5 = min(
+        h5_buckets,
+        key=lambda x: (x[0], x[2] if x[2] is not None else float("inf")),
+    ) if h5_buckets else None
+    best_wk = min(
+        wk_buckets,
+        key=lambda x: (x[0], x[2] if x[2] is not None else float("inf")),
+    ) if wk_buckets else None
+    return {
+        "has_5h": best_h5 is not None,
+        "h5_frac": best_h5[0] if best_h5 is not None else None,
+        "h5_observed_ts": best_h5[1] if best_h5 is not None else 0.0,
+        "h5_reset_ts": best_h5[2] if best_h5 is not None else None,
+        "has_weekly": best_wk is not None,
+        "weekly_frac": best_wk[0] if best_wk is not None else None,
+        "weekly_observed_ts": best_wk[1] if best_wk is not None else 0.0,
+        "weekly_reset_ts": best_wk[2] if best_wk is not None else None,
+    }
+
+
+def is_raw_5h_bucket_recovered(acct, reset_ts, group="gemini", now=None, min_frac=0.05):
+    """True only when a post-reset measured snapshot proves quota genuinely recovered."""
+    if not isinstance(acct, dict) or reset_ts is None:
+        return False
+    try:
+        rts_val = float(reset_ts)
+    except (TypeError, ValueError):
+        return False
+    if not math.isfinite(rts_val) or rts_val <= 0.0:
+        return False
+    now_ts = float(time.time() if now is None else now)
+    raw = extract_raw_5h_reset_snapshot(acct, group=group)
+    if not raw.get("has_5h"):
+        return False
+    obs_ts = float(raw.get("h5_observed_ts") or 0.0)
+    if not math.isfinite(obs_ts) or obs_ts <= 0.0 or obs_ts <= rts_val:
+        return False
+    score = quota_score(acct, now=now_ts, group=group, threshold=min_frac)
+    if not score.get("known") or score.get("stale") or score.get("projected_reset"):
+        return False
+    eff = score.get("effective_frac")
+    mod_min = score.get("models_min_frac")
+    if eff is None or float(eff) <= float(min_frac) + 1e-12:
+        return False
+    if mod_min is None or float(mod_min) <= 0.0:
+        return False
+    return True
+
+
 def _unknown_score(tier_incompatible=False):
     return {
         "known": False,
@@ -550,6 +654,33 @@ def quota_score(acct, now=None, group="gemini", threshold=0.15):
     }
 
 
+_RESET_SOURCE_RANK = {
+    "explicit_429": 3,
+    "observed_zero": 2,
+    "conflict": 2,
+    "inferred": 1,
+}
+
+
+def _valid_positive_int(val):
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return 0
+    if not math.isfinite(val) or float(val) <= 0.0:
+        return 0
+    return int(val)
+
+
+def _entry_explicit_until(entry):
+    if not isinstance(entry, dict):
+        return 0
+    exp = _valid_positive_int(entry.get("explicit_until"))
+    if exp > 0:
+        return exp
+    if entry.get("reset_source") == "explicit_429":
+        return _valid_positive_int(entry.get("until"))
+    return 0
+
+
 def prune_cooldowns(state, now=None):
     now = now if now is not None else time.time()
     cds = state.get("account_cooldowns")
@@ -563,22 +694,29 @@ def prune_cooldowns(state, now=None):
         em_low = email.strip().lower()
         if not em_low:
             continue
-        top_until = info.get("until") or 0
+        top_until = max(int(info.get("until") or 0), _entry_explicit_until(info))
         raw_groups = info.get("groups")
         live_groups = {}
         if isinstance(raw_groups, dict):
             for g_key, g_info in raw_groups.items():
                 if not isinstance(g_info, dict):
                     continue
-                g_until = g_info.get("until") or 0
+                g_until = max(int(g_info.get("until") or 0), _entry_explicit_until(g_info))
                 if g_until > now:
-                    live_groups[normalize_group(g_key)] = g_info
+                    if int(g_info.get("until") or 0) < g_until:
+                        g_copy = dict(g_info)
+                        g_copy["until"] = g_until
+                        live_groups[normalize_group(g_key)] = g_copy
+                    else:
+                        live_groups[normalize_group(g_key)] = g_info
         if top_until > now and live_groups:
             entry = dict(info)
+            entry["until"] = top_until
             entry["groups"] = live_groups
             alive[em_low] = entry
         elif top_until > now:
             entry = dict(info)
+            entry["until"] = top_until
             entry.pop("groups", None)
             alive[em_low] = entry
         elif live_groups:
@@ -587,10 +725,52 @@ def prune_cooldowns(state, now=None):
     return alive
 
 
-def cooldown_meta_from_score(score, is_429=False):
+def _false_429_heal_record(state, em_low, norm_group, now):
+    if not isinstance(state, dict) or not em_low:
+        return None
+    heals = state.get("false_429_heals")
+    if not isinstance(heals, dict):
+        return None
+    acct_heals = heals.get(em_low)
+    if not isinstance(acct_heals, dict):
+        return None
+    rec = acct_heals.get(norm_group)
+    if not isinstance(rec, dict):
+        return None
+    if float(rec.get("blocked_until") or 0.0) <= float(now):
+        return None
+    return rec
+
+
+def _record_false_429_heal_block(state, em_low, norm_group, orig_until, now):
+    heals = state.get("false_429_heals")
+    if not isinstance(heals, dict):
+        heals = {}
+        state["false_429_heals"] = heals
+    acct_heals = heals.get(em_low)
+    if not isinstance(acct_heals, dict):
+        acct_heals = {}
+        heals[em_low] = acct_heals
+    blocked_until = int(max(float(orig_until or 0), float(now) + float(FALSE_429_MIN_BLOCK_SECONDS)))
+    acct_heals[norm_group] = {
+        "healed_at": int(now),
+        "blocked_until": blocked_until,
+    }
+    return blocked_until
+
+
+def cooldown_meta_from_score(score, is_429=False, reset_source=None, explicit_until=None):
     """Extract optional lock-time snapshot context to prevent stale/lagging unlocks."""
+    exp_until = _valid_positive_int(explicit_until)
     if not isinstance(score, dict) or not score.get("known"):
-        return {"pending_window_confirm": True} if is_429 else None
+        if is_429:
+            out = {"pending_window_confirm": True}
+            if reset_source in _VALID_RESET_SOURCES:
+                out["reset_source"] = str(reset_source)
+            if exp_until > 0:
+                out["explicit_until"] = exp_until
+            return out
+        return {"explicit_until": exp_until} if exp_until > 0 else None
     wk_frac = score.get("weekly_frac")
     w5h_frac = score.get("w5h_frac")
     mod_frac = score.get("models_min_frac")
@@ -619,7 +799,14 @@ def cooldown_meta_from_score(score, is_429=False):
         meta["locked_w5h_reset_ts"] = int(score["w5h_reset_ts"])
     if bottleneck:
         meta["locked_bottleneck"] = str(bottleneck)
+    if exp_until > 0:
+        meta["explicit_until"] = exp_until
     if is_429:
+        if reset_source in _VALID_RESET_SOURCES:
+            meta["reset_source"] = str(reset_source)
+        locked_obs = float(score.get("newest_observed_ts") or 0.0)
+        if locked_obs > 0.0:
+            meta["locked_observed_ts"] = locked_obs
         snapshot_not_zero = bool(
             (wk_frac is None or float(wk_frac) > 0.0)
             and (w5h_frac is None or float(w5h_frac) > 0.0)
@@ -628,6 +815,122 @@ def cooldown_meta_from_score(score, is_429=False):
         if snapshot_not_zero:
             meta["pending_window_confirm"] = True
     return meta or None
+
+
+def _check_and_log_false_429_relapse(state, em_low, norm_group, reason, now):
+    if str(reason or "") not in FALSE_429_REASON_WHITELIST:
+        return
+    rec = _false_429_heal_record(state, em_low, norm_group, now)
+    if rec is not None:
+        rec["relapsed"] = True
+        rec["relapsed_at"] = int(now)
+        log(
+            "FALSE_429_HEAL_RELAPSE acct=%s group=%s reason=%s blocked_until=%d"
+            % (account_alias(em_low), norm_group, str(reason), int(rec.get("blocked_until") or 0))
+        )
+
+
+_SAMPLE_RESET_KEYS = frozenset({
+    "false_429_obs_samples",
+    "false_429_h5_obs_samples",
+    "false_429_wk_obs_samples",
+    "_last_f429_reject_reason",
+    "_last_f429_reject_ts",
+})
+
+
+def _merge_cooldown_entry(prev_entry, until_ts, reason, now, clean_meta):
+    """Merge a new cooldown event into prev_entry without losing explicit deadlines or strong provenance.
+
+    Always resets old false_429 observation samples so distinct events never mix evidence.
+    """
+    prev_e = prev_entry if isinstance(prev_entry, dict) else {}
+    prev_until = int(prev_e.get("until") or 0)
+    new_until = int(until_ts)
+    prev_active = prev_until > now
+
+    prev_exp = _entry_explicit_until(prev_e) if prev_active else 0
+    new_exp = _valid_positive_int(clean_meta.get("explicit_until"))
+    if clean_meta.get("reset_source") == "explicit_429" and new_exp <= 0:
+        new_exp = new_until
+    merged_exp = max(prev_exp, new_exp)
+    until = max(new_until, prev_until if prev_active else 0, merged_exp)
+
+    prev_src_raw = prev_e.get("reset_source") if prev_active else None
+    prev_src = (
+        prev_src_raw
+        if (prev_src_raw in _VALID_RESET_SOURCES or prev_src_raw == "conflict")
+        else None
+    )
+    new_src_raw = clean_meta.get("reset_source")
+    new_src = new_src_raw if new_src_raw in _VALID_RESET_SOURCES else None
+
+    prev_rank = _RESET_SOURCE_RANK.get(prev_src, 0)
+    new_rank = _RESET_SOURCE_RANK.get(new_src, 0)
+    prev_strong = bool(prev_active and (prev_exp > now or prev_src in ("explicit_429", "observed_zero", "conflict")))
+    new_strong = bool(new_exp > now or new_src in ("explicit_429", "observed_zero"))
+    conflict = bool(prev_active and prev_e.get("source_conflict"))
+
+    def _copy_prev_evidence(dst):
+        for k, v in prev_e.items():
+            if k in ("until", "reason", "set_at", "groups") or k in _SAMPLE_RESET_KEYS:
+                continue
+            dst[k] = v
+
+    if prev_strong and not new_strong:
+        # Never let a weaker inferred or metadata-less event overwrite strong lock evidence.
+        entry = {"until": until, "reason": str(prev_e.get("reason") or reason), "set_at": int(prev_e.get("set_at") or now)}
+        _copy_prev_evidence(entry)
+        if new_src == "inferred" or (new_src is None and prev_src in ("explicit_429", "observed_zero", "conflict")):
+            conflict = True
+    elif prev_strong and new_strong and prev_src and new_src and prev_src != new_src:
+        conflict = True
+        if prev_rank >= new_rank or (prev_exp > now and new_exp <= 0):
+            entry = {"until": until, "reason": str(prev_e.get("reason") or reason), "set_at": int(prev_e.get("set_at") or now)}
+            _copy_prev_evidence(entry)
+        else:
+            entry = {"until": until, "reason": str(reason), "set_at": int(now)}
+            for k, v in clean_meta.items():
+                if k not in _SAMPLE_RESET_KEYS:
+                    entry[k] = v
+    elif prev_active and not prev_strong and new_strong:
+        # Stronger new event upgrades a weaker inferred/untyped active lock.
+        entry = {"until": until, "reason": str(reason), "set_at": int(now)}
+        for k, v in clean_meta.items():
+            if k not in _SAMPLE_RESET_KEYS:
+                entry[k] = v
+    elif prev_active and not prev_strong and not new_strong:
+        if prev_src == "inferred" and new_src is None:
+            # Missing-metadata event merging onto inferred lock marks conflict to disable fast heal.
+            conflict = True
+        if new_until >= prev_until and clean_meta:
+            entry = {"until": until, "reason": str(reason), "set_at": int(now)}
+            for k, v in clean_meta.items():
+                if k not in _SAMPLE_RESET_KEYS:
+                    entry[k] = v
+            if prev_src == "inferred" and new_src is None:
+                entry["reset_source"] = "inferred"
+        else:
+            entry = {"until": until, "reason": str(prev_e.get("reason") or reason), "set_at": int(prev_e.get("set_at") or now)}
+            _copy_prev_evidence(entry)
+            if new_src == "inferred" and prev_src is None:
+                conflict = True
+                entry["reset_source"] = "inferred"
+    else:
+        entry = {"until": until, "reason": str(reason), "set_at": int(now)}
+        for k, v in clean_meta.items():
+            if k not in _SAMPLE_RESET_KEYS:
+                entry[k] = v
+
+    # Ensure no stale observation samples survive any event write/merge.
+    for sk in _SAMPLE_RESET_KEYS:
+        entry.pop(sk, None)
+
+    if merged_exp > 0:
+        entry["explicit_until"] = merged_exp
+    if conflict:
+        entry["source_conflict"] = True
+    return entry
 
 
 def set_account_cooldown(state, email, until_ts, reason, now=None, group=None, meta=None):
@@ -640,39 +943,15 @@ def set_account_cooldown(state, email, until_ts, reason, now=None, group=None, m
     norm_g = normalize_group(group) if group is not None else None
     clean_meta = {k: v for k, v in meta.items() if v is not None} if isinstance(meta, dict) else {}
     if norm_g and norm_g != "all":
+        _check_and_log_false_429_relapse(state, key, norm_g, reason, now)
         groups = dict(prev.get("groups") or {})
         prev_g = groups.get(norm_g) or {}
-        prev_until = int(prev_g.get("until") or 0)
-        new_until = int(until_ts)
-        until = max(new_until, prev_until)
-        g_entry = {"until": until, "reason": str(reason), "set_at": int(now)}
-        if new_until >= prev_until and clean_meta:
-            g_entry.update(clean_meta)
-        else:
-            for k, v in prev_g.items():
-                if k not in ("until", "reason", "set_at"):
-                    g_entry[k] = v
-            if clean_meta:
-                for k, v in clean_meta.items():
-                    g_entry.setdefault(k, v)
-        groups[norm_g] = g_entry
+        groups[norm_g] = _merge_cooldown_entry(prev_g, until_ts, reason, now, clean_meta)
         entry = dict(prev)
         entry["groups"] = groups
         cds[key] = entry
         return
-    prev_until = int(prev.get("until") or 0)
-    new_until = int(until_ts)
-    until = max(new_until, prev_until)
-    entry = {"until": until, "reason": str(reason), "set_at": int(now)}
-    if new_until >= prev_until and clean_meta:
-        entry.update(clean_meta)
-    else:
-        for k, v in prev.items():
-            if k not in ("until", "reason", "set_at", "groups"):
-                entry[k] = v
-        if clean_meta:
-            for k, v in clean_meta.items():
-                entry.setdefault(k, v)
+    entry = _merge_cooldown_entry(prev, until_ts, reason, now, clean_meta)
     if isinstance(prev.get("groups"), dict) and prev["groups"]:
         entry["groups"] = dict(prev["groups"])
     cds[key] = entry
@@ -814,7 +1093,110 @@ def infer_429_group(acct, target_group, hit_reset_secs, now, threshold=0.15, tol
     return norm_target, "default"
 
 
-def reconcile_cooldowns(state, accounts_by_email, group, threshold, now=None, tolerance_s=300, stairs=None):
+def _evaluate_false_429_fast_heal(state, em_low, norm_group, entry, acct, target_score, now):
+    """Strict gate for inferred high-balance pending_window_confirm 429 cooldowns.
+
+    Returns (eligible: bool, reason: str, obs_count: int, span_s: float).
+    Updates distinct post-lock observation samples inside entry when fresh bucket data exists.
+    """
+    reason = str(entry.get("reason") or "")
+    if reason not in FALSE_429_REASON_WHITELIST:
+        return False, "reason_not_whitelisted", 0, 0.0
+    if entry.get("source_conflict"):
+        return False, "source_conflict", 0, 0.0
+    if _entry_explicit_until(entry) > float(now):
+        return False, "explicit_until_active", 0, 0.0
+    if entry.get("reset_source") != "inferred":
+        return False, "reset_source_%s" % str(entry.get("reset_source") or "missing"), 0, 0.0
+    if entry.get("pending_window_confirm") is not True:
+        return False, "not_pending_window_confirm", 0, 0.0
+    if _false_429_heal_record(state, em_low, norm_group, now) is not None:
+        return False, "heal_blocked_cooldown", 0, 0.0
+    locked_eff = entry.get("locked_eff")
+    locked_w5h = entry.get("locked_w5h_frac")
+    if locked_eff is None or float(locked_eff) <= float(FALSE_429_HEALTHY_FLOOR) + 1e-12:
+        return False, "locked_eff_not_healthy", 0, 0.0
+    if locked_w5h is None or float(locked_w5h) <= float(FALSE_429_HEALTHY_FLOOR) + 1e-12:
+        return False, "locked_w5h_not_healthy", 0, 0.0
+    set_at = float(entry.get("set_at") or 0.0)
+    if set_at <= 0.0:
+        return False, "missing_set_at", 0, 0.0
+    raw_locked_obs = entry.get("locked_observed_ts")
+    if (
+        isinstance(raw_locked_obs, bool)
+        or not isinstance(raw_locked_obs, (int, float))
+        or not math.isfinite(raw_locked_obs)
+        or float(raw_locked_obs) <= 0.0
+    ):
+        return False, "missing_locked_observed_ts", 0, 0.0
+    locked_obs = float(raw_locked_obs)
+    if not target_score.get("known") or target_score.get("stale") or target_score.get("projected_reset"):
+        return False, "untrusted_current_score", 0, 0.0
+    cur_eff = target_score.get("effective_frac")
+    cur_wk = target_score.get("weekly_frac")
+    cur_w5h = target_score.get("w5h_frac")
+    cur_mod = target_score.get("models_min_frac")
+    if (
+        cur_eff is None or float(cur_eff) <= float(FALSE_429_HEALTHY_FLOOR) + 1e-12
+        or cur_wk is None or float(cur_wk) <= float(FALSE_429_HEALTHY_FLOOR) + 1e-12
+        or cur_w5h is None or float(cur_w5h) <= float(FALSE_429_HEALTHY_FLOOR) + 1e-12
+    ):
+        return False, "current_quota_not_healthy", 0, 0.0
+    if cur_mod is None or float(cur_mod) <= 0.0:
+        return False, "models_missing_or_zero", 0, 0.0
+
+    raw = extract_raw_5h_reset_snapshot(acct, group=norm_group)
+    if not (raw.get("has_5h") and raw.get("has_weekly")):
+        return False, "missing_required_buckets", 0, 0.0
+    min_fresh_ts = max(set_at, locked_obs)
+    h5_obs = float(raw.get("h5_observed_ts") or 0.0)
+    wk_obs = float(raw.get("weekly_observed_ts") or 0.0)
+    if h5_obs <= min_fresh_ts or wk_obs <= min_fresh_ts:
+        return False, "buckets_not_fresh_after_lock", 0, 0.0
+
+    h5_samples = [
+        float(x)
+        for x in (entry.get("false_429_h5_obs_samples") or [])
+        if not isinstance(x, bool) and isinstance(x, (int, float)) and math.isfinite(x)
+    ]
+    wk_samples = [
+        float(x)
+        for x in (entry.get("false_429_wk_obs_samples") or [])
+        if not isinstance(x, bool) and isinstance(x, (int, float)) and math.isfinite(x)
+    ]
+    if not any(abs(h5_obs - s) < 1e-6 for s in h5_samples):
+        h5_samples.append(h5_obs)
+        h5_samples.sort()
+        entry["false_429_h5_obs_samples"] = h5_samples[-8:]
+    if not any(abs(wk_obs - s) < 1e-6 for s in wk_samples):
+        wk_samples.append(wk_obs)
+        wk_samples.sort()
+        entry["false_429_wk_obs_samples"] = wk_samples[-8:]
+
+    obs_count = min(len(h5_samples), len(wk_samples))
+    h5_span_s = (h5_samples[-1] - h5_samples[0]) if len(h5_samples) >= 2 else 0.0
+    wk_span_s = (wk_samples[-1] - wk_samples[0]) if len(wk_samples) >= 2 else 0.0
+    span_s = min(h5_span_s, wk_span_s)
+
+    if (float(now) - set_at) < float(FALSE_429_MIN_OBSERVE_SECONDS):
+        return False, "observe_window_too_short", obs_count, span_s
+    if len(h5_samples) < 2 or len(wk_samples) < 2:
+        return False, "insufficient_distinct_observations", obs_count, span_s
+    if h5_span_s < float(FALSE_429_MIN_OBS_GAP_SECONDS) or wk_span_s < float(FALSE_429_MIN_OBS_GAP_SECONDS):
+        return False, "observation_span_too_short", obs_count, span_s
+    return True, "ok", obs_count, span_s
+
+
+def reconcile_cooldowns(
+    state,
+    accounts_by_email,
+    group,
+    threshold,
+    now=None,
+    tolerance_s=300,
+    stairs=None,
+    allow_false_429_heal=False,
+):
     """Migrate legacy cross-group cooldowns and heal stale long locks contradicted by fresh snapshots."""
     now = now if now is not None else time.time()
     norm_group = normalize_group(group)
@@ -850,24 +1232,30 @@ def reconcile_cooldowns(state, accounts_by_email, group, threshold, now=None, to
             _other_score, other_resets = _group_low_reset_times(acct, other_g, now, threshold=threshold)
             legacy_until = int(info.get("until") or 0)
             if any(abs(rts - legacy_until) <= tolerance_s for rts in other_resets):
-                cds[em_low] = {
-                    "groups": {
-                        other_g: {
-                            "until": legacy_until,
-                            "reason": str(info.get("reason") or "migrated"),
-                            "set_at": int(info.get("set_at") or 0),
-                        }
-                    }
+                migrated_entry = {
+                    "until": legacy_until,
+                    "reason": str(info.get("reason") or "migrated"),
+                    "set_at": int(info.get("set_at") or 0),
                 }
+                legacy_exp = _entry_explicit_until(info)
+                if legacy_exp > 0:
+                    migrated_entry["explicit_until"] = legacy_exp
+                    migrated_entry["until"] = max(legacy_until, legacy_exp)
+                if info.get("reset_source") in _VALID_RESET_SOURCES:
+                    migrated_entry["reset_source"] = str(info["reset_source"])
+                cds[em_low] = {"groups": {other_g: migrated_entry}}
                 healed.append((em_low, "migrated_to_%s" % other_g))
                 continue
 
         # Case B: calibrate pending/under-locked 429 windows OR heal stale/misattributed long locks.
         entry = info if is_legacy else (info.get("groups") or {}).get(norm_group)
-        if isinstance(entry, dict) and (entry.get("until") or 0) > now:
+        if isinstance(entry, dict) and max(int(entry.get("until") or 0), _entry_explicit_until(entry)) > now:
             reason = str(entry.get("reason") or "")
             set_at = int(entry.get("set_at") or 0)
-            until = int(entry.get("until") or 0)
+            explicit_until = _entry_explicit_until(entry)
+            until = max(int(entry.get("until") or 0), explicit_until)
+            if explicit_until > 0 and int(entry.get("until") or 0) < explicit_until:
+                entry["until"] = explicit_until
             is_429_reason = (
                 ("429" in reason)
                 or reason in ("quota_error_429", "quota_error_429_stale_acp", "quota_429", "log_429")
@@ -891,9 +1279,11 @@ def reconcile_cooldowns(state, accounts_by_email, group, threshold, now=None, to
                 max_until = int(now + MAX_QUARANTINE_SECONDS)
 
                 if cal_wk_frac is not None and float(cal_wk_frac) <= 0.0 and cal_wk_rts and cal_wk_rts > now:
-                    target_until = min(max_until, max(min_until, int(cal_wk_rts)))
+                    target_until = max(min(max_until, max(min_until, int(cal_wk_rts))), explicit_until)
                     if pending or target_until > (until + 5):
-                        entry["until"] = max(until, target_until)
+                        entry["until"] = max(until, target_until, explicit_until)
+                        if explicit_until > 0:
+                            entry["explicit_until"] = explicit_until
                         entry["locked_weekly_frac"] = 0.0
                         entry["locked_eff"] = 0.0
                         entry["locked_bottleneck"] = "weekly"
@@ -909,8 +1299,10 @@ def reconcile_cooldowns(state, accounts_by_email, group, threshold, now=None, to
                     and cal_w5h_rts
                     and cal_w5h_rts > now
                 ):
-                    target_until = min(max_until, max(min_until, int(cal_w5h_rts)))
+                    target_until = max(min(max_until, max(min_until, int(cal_w5h_rts))), explicit_until)
                     entry["until"] = target_until
+                    if explicit_until > 0:
+                        entry["explicit_until"] = explicit_until
                     entry["locked_eff"] = 0.0
                     entry["locked_bottleneck"] = "5h"
                     entry["locked_w5h_reset_ts"] = int(cal_w5h_rts)
@@ -926,13 +1318,56 @@ def reconcile_cooldowns(state, accounts_by_email, group, threshold, now=None, to
                     and cal_bn_rts
                     and cal_bn_rts > now
                 ):
-                    target_until = min(max_until, max(min_until, int(cal_bn_rts)))
+                    target_until = max(min(max_until, max(min_until, int(cal_bn_rts))), explicit_until)
                     entry["until"] = target_until
+                    if explicit_until > 0:
+                        entry["explicit_until"] = explicit_until
                     entry["locked_eff"] = 0.0
                     entry["locked_bottleneck"] = "model"
                     entry["pending_window_confirm"] = False
                     healed.append((em_low, "calibrated_model_%s" % norm_group))
                     continue
+
+            # Phase 1/2: strict observation & optional one-shot fast heal for inferred high-balance 429 locks.
+            # Runs strictly AFTER explicit zero-quota calibration so real depleted windows always win.
+            if (
+                reason in FALSE_429_REASON_WHITELIST
+                and (entry.get("pending_window_confirm") is True or entry.get("reset_source") == "inferred")
+            ):
+                f429_ok, f429_reason, f429_obs_n, f429_span = _evaluate_false_429_fast_heal(
+                    state, em_low, norm_group, entry, acct, target_score, now
+                )
+                alias = account_alias(em_low)
+                if f429_ok:
+                    log(
+                        "FALSE_429_HEAL_ELIGIBLE acct=%s group=%s obs_count=%d span_s=%.0f fast_heal_enabled=%s"
+                        % (alias, norm_group, f429_obs_n, f429_span, bool(allow_false_429_heal))
+                    )
+                    if allow_false_429_heal:
+                        if explicit_until > now:
+                            entry["explicit_until"] = explicit_until
+                            if until > explicit_until:
+                                entry["until"] = explicit_until
+                            continue
+                        _record_false_429_heal_block(state, em_low, norm_group, until, now)
+                        if is_legacy:
+                            cds.pop(em_low, None)
+                        else:
+                            info["groups"].pop(norm_group, None)
+                            if (not info["groups"]) and ((info.get("until") or 0) <= now):
+                                cds.pop(em_low, None)
+                        healed.append((em_low, "healed_false_429_%s" % norm_group))
+                        continue
+                else:
+                    last_rej_r = entry.get("_last_f429_reject_reason")
+                    last_rej_t = float(entry.get("_last_f429_reject_ts") or 0.0)
+                    if last_rej_r != f429_reason or (float(now) - last_rej_t) >= 300.0:
+                        entry["_last_f429_reject_reason"] = f429_reason
+                        entry["_last_f429_reject_ts"] = float(now)
+                        log(
+                            "FALSE_429_HEAL_REJECTED acct=%s group=%s reason=%s obs_count=%d span_s=%.0f"
+                            % (alias, norm_group, f429_reason, f429_obs_n, f429_span)
+                        )
 
             is_legacy_threshold_stair_heal = bool(
                 stair_active
@@ -1008,6 +1443,12 @@ def reconcile_cooldowns(state, accounts_by_email, group, threshold, now=None, to
                         is_stale_long_lock_heal = False
 
             if is_legacy_threshold_stair_heal or is_stale_long_lock_heal:
+                if explicit_until > now:
+                    entry["explicit_until"] = explicit_until
+                    if until > explicit_until:
+                        entry["until"] = explicit_until
+                        healed.append((em_low, "clamped_to_explicit_%s" % norm_group))
+                    continue
                 if is_legacy:
                     cds.pop(em_low, None)
                 else:

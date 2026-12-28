@@ -22,16 +22,19 @@ from .config import (
     acquire_lock,
     get_effective_policy,
     is_account_allowed,
+    is_work_lease_enabled,
     load_state,
     log,
     save_state,
 )
 from .cooldown_policy import (
     _classify_delayed_prev_hit,
+    _explicit_until_from_hit,
     _format_manual_pin_status,
     _hit_is_claude_for_pin,
     _is_claude_realtime_exhausted,
     _is_pin_expired,
+    _quarantine_decision_from_score,
     _quarantine_secs_from_score,
     _resolve_pin_ttl,
     _safe_sync_cli_only,
@@ -42,6 +45,7 @@ from .cooldown_policy import (
 )
 from .monitor import (
     advance_log_cursors_to_eof,
+    is_cli_busy,
     is_desktop_busy,
     scan_logs_for_events,
     scan_logs_for_quota_errors,
@@ -93,33 +97,86 @@ from .switcher import (
 from .work_lease import gate_switch_locked
 
 
+def evaluate_weekly_reset_upgrade(
+    active_score,
+    cand_score,
+    *,
+    group="gemini",
+    min_advantage_s=WEEKLY_RESET_SWITCH_MIN_ADVANTAGE_SECONDS,
+    burn_through_seconds=STAIR_BURN_THROUGH_SECONDS,
+    min_target_eff=SAFE_TARGET_FLOOR,
+    recent_auto_switches=0,
+    l1_open=False,
+    l2_frozen=False,
+    active_burn_through=False,
+):
+    """Unified pure guardrail for non-urgent proactive weekly_reset_upgrade."""
+    if normalize_group(group) != "gemini":
+        return False, "non_gemini_group"
+    if l2_frozen:
+        return False, "l2_frozen"
+    if l1_open:
+        return False, "l1_open"
+    if int(recent_auto_switches or 0) > 0:
+        return False, "recent_auto_switch_cooldown"
+    if active_burn_through:
+        return False, "active_burn_through"
+    if not isinstance(active_score, dict) or not active_score.get("known"):
+        return False, "active_unknown"
+    if active_score.get("stale") or active_score.get("projected_reset"):
+        return False, "active_untrusted_snapshot"
+    if not active_score.get("has_weekly_bucket") or active_score.get("weekly_frac") is None:
+        return False, "active_missing_weekly"
+    active_wk_left = int(active_score.get("weekly_reset_left_s") or 0)
+    if active_wk_left <= 0:
+        return False, "active_weekly_not_future"
+    active_eff = active_score.get("effective_frac")
+    active_models_min = active_score.get("models_min_frac")
+    active_usable = bool(
+        active_eff is not None
+        and float(active_eff) > 0.0
+        and (active_models_min is None or float(active_models_min) > 0.0)
+    )
+    if active_usable and 0 < active_wk_left <= int(burn_through_seconds):
+        return False, "active_weekly_imminent_burn"
+
+    if not isinstance(cand_score, dict) or not cand_score.get("known"):
+        return False, "cand_unknown"
+    if cand_score.get("stale") or cand_score.get("projected_reset"):
+        return False, "cand_untrusted_snapshot"
+    if not cand_score.get("has_weekly_bucket") or cand_score.get("weekly_frac") is None:
+        return False, "cand_missing_weekly"
+    cand_wk_left = int(cand_score.get("weekly_reset_left_s") or 0)
+    if cand_wk_left <= 0:
+        return False, "cand_weekly_not_future"
+    cand_eff = cand_score.get("effective_frac")
+    cand_models_min = cand_score.get("models_min_frac")
+    if cand_eff is None or float(cand_eff) <= float(min_target_eff) + 1e-12:
+        return False, "cand_below_safe_floor"
+    if cand_models_min is not None and float(cand_models_min) <= 0.0:
+        return False, "cand_zero_model"
+    if (cand_wk_left + max(0, int(min_advantage_s))) > active_wk_left:
+        return False, "insufficient_weekly_advantage"
+    return True, "ok"
+
+
 def _has_meaningfully_shorter_weekly_reset(
     active_score,
     cand_score,
     min_advantage_s=WEEKLY_RESET_SWITCH_MIN_ADVANTAGE_SECONDS,
+    burn_through_seconds=STAIR_BURN_THROUGH_SECONDS,
+    min_target_eff=SAFE_TARGET_FLOOR,
 ):
-    """True when a fresh healthy candidate has a future weekly reset meaningfully sooner than active."""
-    if not cand_score or not cand_score.get("known"):
-        return False
-    if cand_score.get("stale") or cand_score.get("projected_reset"):
-        return False
-    if not cand_score.get("has_weekly_bucket") or cand_score.get("weekly_frac") is None:
-        return False
-    cand_wk_left = int(cand_score.get("weekly_reset_left_s") or 0)
-    if cand_wk_left <= 0:
-        return False
-    if not active_score or not active_score.get("known"):
-        return False
-    active_has_future_weekly = bool(
-        active_score.get("has_weekly_bucket")
-        and active_score.get("weekly_frac") is not None
-        and (not active_score.get("projected_reset"))
-        and int(active_score.get("weekly_reset_left_s") or 0) > 0
+    """True when both active and fresh candidate have future weekly resets and candidate is meaningfully sooner."""
+    ok, _reason = evaluate_weekly_reset_upgrade(
+        active_score,
+        cand_score,
+        group="gemini",
+        min_advantage_s=min_advantage_s,
+        burn_through_seconds=burn_through_seconds,
+        min_target_eff=min_target_eff,
     )
-    if not active_has_future_weekly:
-        return True
-    active_wk_left = int(active_score.get("weekly_reset_left_s") or 0)
-    return (cand_wk_left + max(0, int(min_advantage_s))) <= active_wk_left
+    return ok
 
 
 def _log_pool_exhausted(state, group, active_email, note, now, dry_run):
@@ -642,6 +699,7 @@ def evaluate_pool_once(
             score_threshold,
             now=now,
             stairs=stairs if stair_enabled else None,
+            allow_false_429_heal=bool(get_effective_policy().get("false_429_fast_heal_enabled", False)),
         )
         cds = work_state.get("account_cooldowns") or {}
         if healed and not dry_run:
@@ -821,7 +879,7 @@ def evaluate_pool_once(
                     if inf_g == norm_target_pre
                     else (quota_score(old_acct, now=now, group=inf_g, threshold=score_threshold) if old_acct else _empty_score())
                 )
-                q_s = _quarantine_secs_from_score(inf_sc, now, hit_reset_secs=sh.get("reset_secs"), is_429=True)
+                q_s, q_src = _quarantine_decision_from_score(inf_sc, now, hit_reset_secs=sh.get("reset_secs"), is_429=True)
                 if not dry_run:
                     stale_reason = (
                         "quota_error_429_stale_acp"
@@ -835,7 +893,12 @@ def evaluate_pool_once(
                         stale_reason,
                         now=now,
                         group=inf_g,
-                        meta=cooldown_meta_from_score(inf_sc, is_429=True),
+                        meta=cooldown_meta_from_score(
+                            inf_sc,
+                            is_429=True,
+                            reset_source=q_src,
+                            explicit_until=_explicit_until_from_hit(now, sh.get("reset_secs")),
+                        ),
                     )
                     if sh.get("source") == "acp" and sh.get("acp_pid"):
                         mark_acp_immediate_pid(
@@ -1000,6 +1063,7 @@ def evaluate_pool_once(
                         log("MANUAL_PIN_CLEARED email=%s reason=claude_quota_exhausted" % active_email)
                 else:
                     claude_unlock_q = None
+                    claude_unlock_hit_reset_s = None
                     for h in error_hits:
                         h_aff = (
                             cli_email
@@ -1030,6 +1094,7 @@ def evaluate_pool_once(
                         )
                         if is_claude:
                             claude_unlock_q = q_secs
+                            claude_unlock_hit_reset_s = h.get("reset_secs")
                             break
                     if claude_unlock_q is not None:
                         if not dry_run:
@@ -1039,6 +1104,12 @@ def evaluate_pool_once(
                                 if claude_unlock_acct
                                 else None
                             )
+                            _cu_q, _cu_src = _quarantine_decision_from_score(
+                                claude_unlock_sc,
+                                now,
+                                hit_reset_secs=claude_unlock_hit_reset_s,
+                                is_429=True,
+                            )
                             set_account_cooldown(
                                 work_state,
                                 active_email,
@@ -1046,7 +1117,12 @@ def evaluate_pool_once(
                                 "quota_error_429",
                                 now=now,
                                 group="claude",
-                                meta=cooldown_meta_from_score(claude_unlock_sc, is_429=True),
+                                meta=cooldown_meta_from_score(
+                                    claude_unlock_sc,
+                                    is_429=True,
+                                    reset_source=_cu_src,
+                                    explicit_until=_explicit_until_from_hit(now, claude_unlock_hit_reset_s),
+                                ),
                             )
                             log("MANUAL_PIN_CLEARED email=%s reason=claude_429" % active_email)
                         work_state.pop("manual_pin", None)
@@ -1313,7 +1389,7 @@ def evaluate_pool_once(
                     if inferred_group == norm_target
                     else (quota_score(aff_acct, now=now, group=inferred_group, threshold=score_threshold) if aff_acct else _empty_score())
                 )
-                q_secs = _quarantine_secs_from_score(inferred_score, now, hit_reset_secs=hit.get("reset_secs"), is_429=True)
+                q_secs, q_src = _quarantine_decision_from_score(inferred_score, now, hit_reset_secs=hit.get("reset_secs"), is_429=True)
                 if not dry_run and affected:
                     set_account_cooldown(
                         work_state,
@@ -1322,7 +1398,12 @@ def evaluate_pool_once(
                         "quota_error_429",
                         now=now,
                         group=inferred_group,
-                        meta=cooldown_meta_from_score(inferred_score, is_429=True),
+                        meta=cooldown_meta_from_score(
+                            inferred_score,
+                            is_429=True,
+                            reset_source=q_src,
+                            explicit_until=_explicit_until_from_hit(now, hit.get("reset_secs")),
+                        ),
                     )
 
                 if inferred_group != norm_target:
@@ -1490,6 +1571,7 @@ def evaluate_pool_once(
             a_weekly_reset_upgrade = False
             wk_upgrade_candidate = None
             wk_upgrade_score = None
+            active_bt = bool(stair_enabled and active_stage and active_stage.get("burn_through"))
             if (
                 weekly_reset_upgrade_enabled
                 and normalize_group(args.group) == "gemini"
@@ -1498,7 +1580,6 @@ def evaluate_pool_once(
                 and (not a_below)
                 and (not a_stair_upgrade)
                 and active_score["known"]
-                and (not (stair_enabled and active_stage and active_stage.get("burn_through")))
             ):
                 if stair_enabled:
                     _wk_cand, _wk_cand_score, _, _, _ = pick_healthy_stair(
@@ -1520,10 +1601,23 @@ def evaluate_pool_once(
                         allow_fallback=False,
                         state=work_state,
                     )
-                if _wk_cand is not None and _has_meaningfully_shorter_weekly_reset(active_score, _wk_cand_score):
-                    a_weekly_reset_upgrade = True
-                    wk_upgrade_candidate = _wk_cand
-                    wk_upgrade_score = _wk_cand_score
+                if _wk_cand is not None:
+                    _wru_ok, _wru_reason = evaluate_weekly_reset_upgrade(
+                        active_score,
+                        _wk_cand_score,
+                        group=args.group,
+                        min_advantage_s=WEEKLY_RESET_SWITCH_MIN_ADVANTAGE_SECONDS,
+                        burn_through_seconds=burn_through_s,
+                        min_target_eff=SAFE_TARGET_FLOOR,
+                        recent_auto_switches=cb_status.get("weekly_upgrade_recent_auto_switches", cb_status.get("recent_auto_switches", 0)),
+                        l1_open=cb_status.get("l1_open", False),
+                        l2_frozen=cb_status.get("l2_frozen", False),
+                        active_burn_through=active_bt,
+                    )
+                    if _wru_ok:
+                        a_weekly_reset_upgrade = True
+                        wk_upgrade_candidate = _wk_cand
+                        wk_upgrade_score = _wk_cand_score
 
             if a_unusable or a_quarantined or a_below or a_stair_upgrade or a_weekly_reset_upgrade:
                 is_zero_depleted = bool(
@@ -1609,13 +1703,23 @@ def evaluate_pool_once(
                                 or float(_picked_tier_floor) <= active_tier_floor + 1e-12
                                 or slower_reset_upgrade
                             ):
-                                if (
-                                    weekly_reset_upgrade_enabled
-                                    and picked is not None
-                                    and normalize_group(args.group) == "gemini"
-                                    and (not slower_reset_upgrade)
-                                    and _has_meaningfully_shorter_weekly_reset(active_score, picked_score)
-                                ):
+                                _fb_wru_ok, _fb_wru_reason = (
+                                    evaluate_weekly_reset_upgrade(
+                                        active_score,
+                                        picked_score,
+                                        group=args.group,
+                                        min_advantage_s=WEEKLY_RESET_SWITCH_MIN_ADVANTAGE_SECONDS,
+                                        burn_through_seconds=burn_through_s,
+                                        min_target_eff=SAFE_TARGET_FLOOR,
+                                        recent_auto_switches=cb_status.get("weekly_upgrade_recent_auto_switches", cb_status.get("recent_auto_switches", 0)),
+                                        l1_open=cb_status.get("l1_open", False),
+                                        l2_frozen=cb_status.get("l2_frozen", False),
+                                        active_burn_through=active_bt,
+                                    )
+                                    if (weekly_reset_upgrade_enabled and picked is not None and (not slower_reset_upgrade))
+                                    else (False, "disabled")
+                                )
+                                if _fb_wru_ok:
                                     a_weekly_reset_upgrade = True
                                     is_stair_step = True
                                     urgent = False
@@ -1706,19 +1810,50 @@ def evaluate_pool_once(
                             trigger = "stair_upgrade"
                         else:
                             trigger = "threshold_cli" if cli_only else "threshold_idle"
-                        if (not urgent) and (not cli_only):
+                        if (not urgent) and a_weekly_reset_upgrade and cli_only:
+                            acp_idle_s = float((get_effective_policy().get("acp_reload") or {}).get("idle_seconds", 45) or 45)
+                            req_idle_s = float(getattr(args, "idle_seconds", 0) or 0)
+                            cli_idle_s = max(acp_idle_s, req_idle_s)
+                            cli_busy, cli_busy_reason = is_cli_busy(
+                                idle_seconds=cli_idle_s,
+                                now=now,
+                                extra_logs=extra_logs,
+                            )
+                            if cli_busy:
+                                deferred = True
+                                decision = "deferred_busy"
+                                note = "CLI 活动或无法确认空闲(%s)，非紧急周升级持续延后（禁止超时强切）" % cli_busy_reason
+                                if not dry_run:
+                                    log(
+                                        "WEEKLY_RESET_UPGRADE_DEFERRED reason=%s from=%s to=%s work_lease_enabled=%s idle_s=%.0f"
+                                        % (
+                                            cli_busy_reason,
+                                            active_email,
+                                            picked.get("email"),
+                                            is_work_lease_enabled(),
+                                            cli_idle_s,
+                                        )
+                                    )
+                                    save_state(work_state)
+                        elif (not urgent) and (not cli_only):
                             busy, busy_reason = is_desktop_busy(idle_seconds=args.idle_seconds, now=now)
                             if busy:
                                 pend = work_state.get("pending_switch") or {}
                                 first_ts = int(pend.get("first_seen_ts") or now)
-                                if (now - first_ts) < args.idle_max_wait:
+                                if a_weekly_reset_upgrade or (now - first_ts) < args.idle_max_wait:
                                     deferred = True
                                     decision = "deferred_busy"
-                                    note = "客户端正在生成中(%s)，等待空闲(已等 %ds/%ds)" % (
-                                        busy_reason,
-                                        int(now - first_ts),
-                                        int(args.idle_max_wait),
-                                    )
+                                    if a_weekly_reset_upgrade:
+                                        note = "客户端正在生成中(%s)，非紧急周升级持续延后(已等 %ds，禁止超时强切)" % (
+                                            busy_reason,
+                                            int(now - first_ts),
+                                        )
+                                    else:
+                                        note = "客户端正在生成中(%s)，等待空闲(已等 %ds/%ds)" % (
+                                            busy_reason,
+                                            int(now - first_ts),
+                                            int(args.idle_max_wait),
+                                        )
                                     if not dry_run:
                                         work_state["pending_switch"] = {
                                             "first_seen_ts": first_ts,

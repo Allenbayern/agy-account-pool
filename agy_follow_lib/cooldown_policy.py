@@ -62,13 +62,17 @@ def _empty_score_fallback():
     }
 
 
-def _quarantine_secs_from_score(score, now, hit_reset_secs=None, is_429=False):
+def _quarantine_decision_from_score(score, now, hit_reset_secs=None, is_429=False):
+    """Return (quarantine_seconds, reset_source) where source is explicit_429 | observed_zero | inferred."""
     candidates = []
+    explicit_reset = False
+    observed_zero = False
     if hit_reset_secs:
         try:
             hr = int(hit_reset_secs)
             if hr > 0:
                 candidates.append(hr)
+                explicit_reset = True
         except (TypeError, ValueError):
             pass
     if isinstance(score, dict):
@@ -82,16 +86,21 @@ def _quarantine_secs_from_score(score, now, hit_reset_secs=None, is_429=False):
 
         if wk_frac is not None and wk_frac <= 0.0 and wk_rts and wk_rts > now:
             candidates.append(int(wk_rts - now))
+            observed_zero = True
         elif w5h_frac is not None and w5h_frac <= 0.0 and (wk_frac is None or wk_frac > 0.0):
             if w5h_rts and w5h_rts > now:
                 candidates.append(int(w5h_rts - now))
+                observed_zero = True
             if mod_frac is not None and mod_frac <= 0.0 and rts and rts > now:
                 candidates.append(int(rts - now))
+                observed_zero = True
         elif mod_frac is not None and mod_frac <= 0.0:
             if bn_rts and bn_rts > now:
                 candidates.append(int(bn_rts - now))
+                observed_zero = True
             if rts and rts > now:
                 candidates.append(int(rts - now))
+                observed_zero = True
         elif is_429 and not candidates:
             # Phase 1: 429 without reset_after on a lagging (non-zero) snapshot -> pre-lock to best known reset window
             if (
@@ -110,9 +119,22 @@ def _quarantine_secs_from_score(score, now, hit_reset_secs=None, is_429=False):
                 candidates.append(int(rts - now))
         elif rts and rts > now:
             candidates.append(int(rts - now))
+    if observed_zero:
+        source = "observed_zero"
+    elif explicit_reset:
+        source = "explicit_429"
+    else:
+        source = "inferred"
     if candidates:
-        return max(MIN_QUARANTINE_SECONDS, min(MAX_QUARANTINE_SECONDS, max(candidates)))
-    return DEFAULT_QUARANTINE_SECONDS
+        secs = max(MIN_QUARANTINE_SECONDS, min(MAX_QUARANTINE_SECONDS, max(candidates)))
+    else:
+        secs = DEFAULT_QUARANTINE_SECONDS
+    return secs, source
+
+
+def _quarantine_secs_from_score(score, now, hit_reset_secs=None, is_429=False):
+    secs, _source = _quarantine_decision_from_score(score, now, hit_reset_secs=hit_reset_secs, is_429=is_429)
+    return secs
 
 
 def _safe_sync_cli_only(acct, from_email, no_reload=False, sync_cursor_flag=True, force=False):
@@ -326,6 +348,22 @@ def _ensure_cb(state):
     return cb
 
 
+def _explicit_until_from_hit(now, hit_reset_secs):
+    """Return explicit 429 deadline epoch seconds when hit_reset_secs is a positive int, else 0."""
+    if not hit_reset_secs:
+        return 0
+    try:
+        hr = int(hit_reset_secs)
+    except (TypeError, ValueError):
+        return 0
+    if hr <= 0:
+        return 0
+    return int(now) + max(MIN_QUARANTINE_SECONDS, min(MAX_QUARANTINE_SECONDS, hr))
+
+
+WEEKLY_RESET_RECENT_SWITCH_WINDOW_SECONDS = 600
+
+
 def get_circuit_breaker_status(state, now=None, cb_cfg=None):
     now_ts = float(time.time() if now is None else now)
     cfg = _cb_config(cb_cfg)
@@ -340,6 +378,7 @@ def get_circuit_breaker_status(state, now=None, cb_cfg=None):
             "l2_remaining_seconds": 0,
             "l2_reason": None,
             "recent_auto_switches": 0,
+            "weekly_upgrade_recent_auto_switches": 0,
         }
     l1_until = float(cb.get("l1_open_until") or 0)
     l2_until = float(cb.get("l2_freeze_until") or 0)
@@ -348,10 +387,16 @@ def get_circuit_breaker_status(state, now=None, cb_cfg=None):
     l1_open = l1_rem > 0
     l2_frozen = l2_rem > 0
     l1_win = max(60, int(cfg.get("l1_window_seconds") or 600))
+    weekly_pause_win = max(WEEKLY_RESET_RECENT_SWITCH_WINDOW_SECONDS, l1_win)
     recent_sw = sum(
         1
         for ts in (cb.get("auto_switch_timestamps") or [])
         if isinstance(ts, (int, float)) and 0 <= (now_ts - float(ts)) <= l1_win
+    )
+    weekly_recent_sw = sum(
+        1
+        for ts in (cb.get("auto_switch_timestamps") or [])
+        if isinstance(ts, (int, float)) and 0 <= (now_ts - float(ts)) <= weekly_pause_win
     )
     if l2_frozen:
         mode = "RISK_FREEZE"
@@ -368,6 +413,7 @@ def get_circuit_breaker_status(state, now=None, cb_cfg=None):
         "l2_remaining_seconds": l2_rem,
         "l2_reason": cb.get("l2_reason") if l2_frozen else None,
         "recent_auto_switches": recent_sw,
+        "weekly_upgrade_recent_auto_switches": weekly_recent_sw,
     }
 
 
@@ -376,16 +422,18 @@ def record_auto_switch(state, now=None, cb_cfg=None, no_notify=False):
     cfg = _cb_config(cb_cfg)
     cb = _ensure_cb(state)
     l1_win = max(60, int(cfg.get("l1_window_seconds") or 600))
+    keep_win = max(WEEKLY_RESET_RECENT_SWITCH_WINDOW_SECONDS, l1_win)
     l1_max = max(1, int(cfg.get("l1_max_switches") or 3))
     l1_cool = max(60, int(cfg.get("l1_cooldown_seconds") or 1800))
 
-    stamps = [
+    kept_stamps = [
         int(ts)
         for ts in (cb.get("auto_switch_timestamps") or [])
-        if isinstance(ts, (int, float)) and (now_ts - float(ts)) <= l1_win and float(ts) <= (now_ts + 5)
+        if isinstance(ts, (int, float)) and (now_ts - float(ts)) <= keep_win and float(ts) <= (now_ts + 5)
     ]
-    stamps.append(int(now_ts))
-    cb["auto_switch_timestamps"] = stamps[-20:]
+    kept_stamps.append(int(now_ts))
+    cb["auto_switch_timestamps"] = kept_stamps[-20:]
+    stamps = [ts for ts in kept_stamps if (now_ts - float(ts)) <= l1_win]
     if len(stamps) >= l1_max:
         new_until = int(now_ts) + l1_cool
         prev_until = int(cb.get("l1_open_until") or 0)
@@ -496,6 +544,7 @@ __all__ = [
     "_hit_is_claude_for_pin",
     "_is_claude_realtime_exhausted",
     "_is_pin_expired",
+    "_quarantine_decision_from_score",
     "_quarantine_secs_from_score",
     "_resolve_pin_ttl",
     "_safe_sync_cli_only",

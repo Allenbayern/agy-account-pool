@@ -2298,12 +2298,22 @@ class TestAgyAccountPool(unittest.TestCase):
         self._write_custom_pool([a_nowk_full, a_nowk_used])
         self.assertEqual(quota.pick_healthy_stair(stairs, now=now)[0]["email"], "nowkused@example.com")
 
-        # 4) Proactive weekly_reset_upgrade switches healthy active (150.8h) -> healthy shorter-reset candidate (4.6h) when explicitly enabled
+        # 4) Proactive weekly_reset_upgrade switches healthy active (150.8h) -> healthy shorter-reset candidate (4.6h)
+        #    when explicitly enabled; CLI mode requires CLI idle confirmation regardless of work_lease_enabled.
         args_cli = self._args(cli_only=True, stair_thresholds="0.20,0.10,0.05,0.00", weekly_reset_upgrade=True)
         self._write_custom_pool([a_used_150h, a_full_6h, a_full_4h], desktop_id="id-150h")
         switcher.sync_cli_only(a_used_150h, no_reload=True, sync_cursor_flag=False, force=True)
+        st_no_guard = engine.evaluate_pool_once(args_cli, {}, now=now, dry_run=False)
+        self.assertEqual(st_no_guard["decision"], "deferred_busy")
+        self.assertEqual(st_no_guard["action"], "none")
+        # Create a quiet CLI log so CLI idle guard confirms safe window
+        quiet_cli_log = os.path.join(self.cli_logs, "cli-quiet.log")
+        with open(quiet_cli_log, "w", encoding="utf-8") as fh:
+            fh.write("idle\n")
+        os.utime(quiet_cli_log, (now - 120, now - 120))
         state = {}
-        st_sw = engine.evaluate_pool_once(args_cli, state, now=now, dry_run=False)
+        with patch.dict(os.environ, {"AGY_WORK_LEASE_ENABLED": "1"}):
+            st_sw = engine.evaluate_pool_once(args_cli, state, now=now, dry_run=False)
         self.assertEqual(st_sw["decision"], "weekly_reset_upgrade")
         self.assertEqual(st_sw["action"], "switched")
         self.assertEqual(st_sw["target_account"], "full4h@example.com")
@@ -2315,7 +2325,8 @@ class TestAgyAccountPool(unittest.TestCase):
         a_cand_4h01 = _mk("id-c401", "cand4h01@example.com", 1.0, 1.0, 4 * 3600, 4 * 3600 + 60)
         self._write_custom_pool([a_act_10h, a_cand_4h01], desktop_id="id-a10")
         switcher.sync_cli_only(a_act_10h, no_reload=True, sync_cursor_flag=False, force=True)
-        st_deb = engine.evaluate_pool_once(args_cli, {}, now=now, dry_run=False)
+        with patch.dict(os.environ, {"AGY_WORK_LEASE_ENABLED": "1"}):
+            st_deb = engine.evaluate_pool_once(args_cli, {}, now=now, dry_run=False)
         self.assertEqual(st_deb["decision"], "pool_keep")
         self.assertEqual(st_deb["target_account"], "act10h@example.com")
 
@@ -2323,25 +2334,28 @@ class TestAgyAccountPool(unittest.TestCase):
         a_stale_1h = _mk("id-st", "stale1h@example.com", 1.0, 1.0, 3600, 3600, obs_ts=now - 15 * 3600)
         self._write_custom_pool([a_used_150h, a_stale_1h], desktop_id="id-150h")
         switcher.sync_cli_only(a_used_150h, no_reload=True, sync_cursor_flag=False, force=True)
-        st_stale = engine.evaluate_pool_once(args_cli, {}, now=now, dry_run=False)
+        with patch.dict(os.environ, {"AGY_WORK_LEASE_ENABLED": "1"}):
+            st_stale = engine.evaluate_pool_once(args_cli, {}, now=now, dry_run=False)
         self.assertEqual(st_stale["decision"], "pool_keep")
 
-        # 7) Active account without future weekly reset DOES switch to fresh candidate with future weekly reset
+        # 7) Active account without future weekly reset must NOT proactively upgrade (Astra R4 guardrail)
         self._write_custom_pool([a_nowk_full, a_full_4h], desktop_id="id-nwf")
         switcher.sync_cli_only(a_nowk_full, no_reload=True, sync_cursor_flag=False, force=True)
-        st_nowk = engine.evaluate_pool_once(args_cli, {}, now=now, dry_run=False)
-        self.assertEqual(st_nowk["decision"], "weekly_reset_upgrade")
-        self.assertEqual(st_nowk["target_account"], "full4h@example.com")
+        with patch.dict(os.environ, {"AGY_WORK_LEASE_ENABLED": "1"}):
+            st_nowk = engine.evaluate_pool_once(args_cli, {}, now=now, dry_run=False)
+        self.assertEqual(st_nowk["decision"], "pool_keep")
+        self.assertEqual(st_nowk["target_account"], "nowkfull@example.com")
 
         # 8) Safety gates: manual_pin and L1 circuit breaker block weekly_reset_upgrade
         self._write_custom_pool([a_used_150h, a_full_4h], desktop_id="id-150h")
         switcher.sync_cli_only(a_used_150h, no_reload=True, sync_cursor_flag=False, force=True)
-        st_pin = engine.evaluate_pool_once(
-            args_cli,
-            {"manual_pin": {"email": "used150h@example.com", "pinned_at": now - 10, "expires_at": now + 3600, "ttl_seconds": 3600, "source": "cli"}},
-            now=now,
-            dry_run=False,
-        )
+        with patch.dict(os.environ, {"AGY_WORK_LEASE_ENABLED": "1"}):
+            st_pin = engine.evaluate_pool_once(
+                args_cli,
+                {"manual_pin": {"email": "used150h@example.com", "pinned_at": now - 10, "expires_at": now + 3600, "ttl_seconds": 3600, "source": "cli"}},
+                now=now,
+                dry_run=False,
+            )
         self.assertEqual(st_pin["decision"], "manual_pin_hold")
 
         from agy_follow_lib import cooldown_policy
@@ -2349,8 +2363,10 @@ class TestAgyAccountPool(unittest.TestCase):
         cooldown_policy.record_auto_switch(l1_state, now=now - 120, no_notify=True)
         cooldown_policy.record_auto_switch(l1_state, now=now - 60, no_notify=True)
         cooldown_policy.record_auto_switch(l1_state, now=now - 10, no_notify=True)
-        st_l1 = engine.evaluate_pool_once(args_cli, l1_state, now=now, dry_run=False)
-        self.assertEqual(st_l1["decision"], "circuit_breaker_l1_hold")
+        with patch.dict(os.environ, {"AGY_WORK_LEASE_ENABLED": "1"}):
+            st_l1 = engine.evaluate_pool_once(args_cli, l1_state, now=now, dry_run=False)
+        self.assertEqual(st_l1["decision"], "pool_keep")
+        self.assertEqual(st_l1["target_account"], "used150h@example.com")
 
         # 9) Desktop busy defers non-urgent weekly_reset_upgrade when cli_only=False
         args_desk = self._args(cli_only=False, stair_thresholds="0.20,0.10,0.05,0.00", weekly_reset_upgrade=True, idle_seconds=60, idle_max_wait=300)
@@ -2364,12 +2380,13 @@ class TestAgyAccountPool(unittest.TestCase):
         a_t5_12h = _mk("id-t5", "t5@example.com", 0.80, 0.09, 4 * 3600, 12 * 3600)
         self._write_custom_pool([a_t10_4d, a_t20_4d, a_t5_12h], desktop_id="id-t10")
         switcher.sync_cli_only(a_t10_4d, no_reload=True, sync_cursor_flag=False, force=True)
-        st_fb = engine.evaluate_pool_once(
-            args_cli,
-            {"gemini_stages": {"t10@example.com": {"stage_idx": 1, "floor": 0.10, "reset_ts": now + 4 * 86400, "last_eff": 0.18, "updated_at": now - 600}}},
-            now=now,
-            dry_run=False,
-        )
+        with patch.dict(os.environ, {"AGY_WORK_LEASE_ENABLED": "1"}):
+            st_fb = engine.evaluate_pool_once(
+                args_cli,
+                {"gemini_stages": {"t10@example.com": {"stage_idx": 1, "floor": 0.10, "reset_ts": now + 4 * 86400, "last_eff": 0.18, "updated_at": now - 600}}},
+                now=now,
+                dry_run=False,
+            )
         self.assertEqual(st_fb["decision"], "weekly_reset_upgrade")
         self.assertEqual(st_fb["target_account"], "t5@example.com")
 

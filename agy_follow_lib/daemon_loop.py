@@ -149,10 +149,11 @@ def run_watch(args):
     stairs_str = ",".join("%.2f" % x for x in watch_stairs) if watch_stairs else "off"
     lr_cfg = get_effective_policy().get("low_quota_refresh") or {}
     low_refresher = ActiveLowQuotaRefresher(lr_cfg)
-    lr_label = "%s@<=%.2f/%ds" % (
+    lr_label = "%s@<=%.2f/%ds,post_5h=%s" % (
         "on" if low_refresher._is_enabled() else "off",
         low_refresher.threshold,
         low_refresher.interval_seconds,
+        "on" if low_refresher._is_post_5h_enabled() else "off",
     )
     log(
         "WATCH 启动 (mode=%s, cli_only=%s, threshold=%.2f, stairs=%s, poll=%.1fs, quota_poll=%.1fs, extra_logs=%d, low_refresh=%s)"
@@ -197,7 +198,7 @@ def run_watch(args):
     init_trigger_reload = bool(init_res.get("action") == "switched" or init_res.get("acp_reload_requested"))
     if init_trigger_reload:
         trigger_acp_reload_async()
-    low_refresher.maybe_trigger_for_active(args, eval_result=init_res, now=time.time())
+    low_refresher.maybe_trigger_for_daemon(args, eval_result=init_res)
 
     last_full_ts = time.time()
     last_sig = _pool_mtime_signature(paths)
@@ -275,7 +276,9 @@ def run_watch(args):
                     trigger_reload = bool(res.get("action") == "switched" or res.get("acp_reload_requested"))
                     last_full_ts = now
                     flags["wake"] = False
-                    low_refresher.maybe_trigger_for_active(args, eval_result=res, now=now)
+                    low_refresher.maybe_trigger_for_daemon(args, eval_result=res)
+                else:
+                    low_refresher.maybe_trigger_post_5h_reset(args)
                 if trigger_reload:
                     trigger_acp_reload_async()
                 if auditor is not None and (now - last_audit_ts) >= audit_interval:

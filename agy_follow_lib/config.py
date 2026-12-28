@@ -49,6 +49,11 @@ DEFAULT_THRESHOLD = 0.0
 DEFAULT_URGENT_THRESHOLD = 0.0
 DEFAULT_STAIR_THRESHOLDS = "off"
 DEFAULT_WEEKLY_RESET_UPGRADE = False
+DEFAULT_FALSE_429_FAST_HEAL_ENABLED = False
+FALSE_429_MIN_OBSERVE_SECONDS = 180
+FALSE_429_MIN_OBS_GAP_SECONDS = 60
+FALSE_429_MIN_BLOCK_SECONDS = 1800
+FALSE_429_HEALTHY_FLOOR = 0.20
 STAIR_BURN_THROUGH_SECONDS = 7200
 STAIR_MIN_DELTA = 0.03
 STAIR_DEBOUNCE_SECONDS = MIN_QUARANTINE_SECONDS
@@ -96,6 +101,15 @@ DEFAULT_LOW_QUOTA_REFRESH = {
     "backoff_max_seconds": 900,
     "timeout_seconds": 20.0,
     "api_base": "http://127.0.0.1:8045",
+    "post_5h_reset_refresh_enabled": True,
+    "post_5h_reset_initial_delay_seconds": 90,
+    "post_5h_reset_retry_interval_seconds": 120,
+    "post_5h_reset_max_attempts": 3,
+    "post_5h_reset_window_seconds": 900,
+    "post_5h_reset_global_min_interval_seconds": 60,
+    "post_5h_reset_429_backoff_seconds": 300,
+    "post_5h_reset_weekly_advantage_seconds": WEEKLY_RESET_SWITCH_MIN_ADVANTAGE_SECONDS,
+    "post_5h_reset_weekly_imminent_seconds": 4 * 3600,
 }
 
 DEFAULT_DUAL_MODEL_GATE = {
@@ -163,7 +177,12 @@ def get_paths():
         "LOG_PATH": _env_path("AGY_FOLLOW_LOG_PATH", "LOG_PATH", default_log_path),
         "AT_BIN": _env_path("AGY_AT_BIN", "AT_BIN", os.path.join(home, ".local", "bin", "antigravity-tools")),
         "LOCK_PATH": _env_path("AGY_LOCK_PATH", "LOCK_PATH", os.path.join(cache_dir, "agy-follow.lock")),
-        "STATE_PATH": _env_path("AGY_STATE_PATH", "STATE_PATH", os.path.join(cache_dir, "agy-follow-state.json")),
+        "STATE_PATH": (state_path := _env_path("AGY_STATE_PATH", "STATE_PATH", os.path.join(cache_dir, "agy-follow-state.json"))),
+        "REFRESH_STATE_PATH": _env_path(
+            "AGY_REFRESH_STATE_PATH",
+            "REFRESH_STATE_PATH",
+            os.path.join(os.path.dirname(state_path) or cache_dir, "agy-follow-refresh-state.json"),
+        ),
         "WORK_LEASE_PATH": _env_path("AGY_WORK_LEASE_PATH", "WORK_LEASE_PATH", os.path.join(cache_dir, "work_lease.json")),
         "CONFIG_PATH": _env_path("AGY_FOLLOW_CONFIG", "AGY_CONFIG_PATH", config_default),
     }
@@ -254,6 +273,14 @@ def get_effective_policy(user_cfg=None):
     else:
         weekly_reset_upgrade = bool(raw_wru)
 
+    raw_f429 = cfg.get("false_429_fast_heal_enabled")
+    if raw_f429 is None:
+        false_429_fast_heal_enabled = DEFAULT_FALSE_429_FAST_HEAL_ENABLED
+    elif isinstance(raw_f429, str):
+        false_429_fast_heal_enabled = raw_f429.strip().lower() in ("1", "true", "yes", "on")
+    else:
+        false_429_fast_heal_enabled = bool(raw_f429)
+
     try:
         burn_through_seconds = (
             int(cfg["burn_through_seconds"])
@@ -341,8 +368,40 @@ def get_effective_policy(user_cfg=None):
                 pass
         if isinstance(raw_lr.get("api_base"), str) and raw_lr["api_base"].strip():
             low_refresh["api_base"] = raw_lr["api_base"].strip().rstrip("/")
+        if "post_5h_reset_refresh_enabled" in raw_lr and raw_lr["post_5h_reset_refresh_enabled"] is not None:
+            raw_p5 = raw_lr["post_5h_reset_refresh_enabled"]
+            if isinstance(raw_p5, str):
+                low_refresh["post_5h_reset_refresh_enabled"] = raw_p5.strip().lower() in ("1", "true", "yes", "on")
+            else:
+                low_refresh["post_5h_reset_refresh_enabled"] = bool(raw_p5)
+        for k, min_v, max_v in (
+            ("post_5h_reset_initial_delay_seconds", 0, None),
+            ("post_5h_reset_retry_interval_seconds", 120, None),
+            ("post_5h_reset_max_attempts", 1, 3),
+            ("post_5h_reset_window_seconds", 90, None),
+            ("post_5h_reset_global_min_interval_seconds", 60, None),
+            ("post_5h_reset_429_backoff_seconds", 300, None),
+            ("post_5h_reset_weekly_advantage_seconds", 0, None),
+            ("post_5h_reset_weekly_imminent_seconds", 0, None),
+        ):
+            if raw_lr.get(k) is not None:
+                try:
+                    val = max(min_v, int(raw_lr[k]))
+                    if max_v is not None:
+                        val = min(max_v, val)
+                    low_refresh[k] = val
+                except (TypeError, ValueError):
+                    pass
+    if "post_5h_reset_refresh_enabled" in cfg and cfg["post_5h_reset_refresh_enabled"] is not None:
+        raw_top_p5 = cfg["post_5h_reset_refresh_enabled"]
+        if isinstance(raw_top_p5, str):
+            low_refresh["post_5h_reset_refresh_enabled"] = raw_top_p5.strip().lower() in ("1", "true", "yes", "on")
+        else:
+            low_refresh["post_5h_reset_refresh_enabled"] = bool(raw_top_p5)
     if os.environ.get("AGY_NO_LOW_QUOTA_REFRESH") == "1":
         low_refresh["enabled"] = False
+    if os.environ.get("AGY_NO_POST_5H_RESET_REFRESH") == "1":
+        low_refresh["post_5h_reset_refresh_enabled"] = False
     if os.environ.get("AGY_LOW_QUOTA_REFRESH_API_BASE"):
         low_refresh["api_base"] = os.environ["AGY_LOW_QUOTA_REFRESH_API_BASE"].strip().rstrip("/")
 
@@ -352,6 +411,7 @@ def get_effective_policy(user_cfg=None):
         "urgent_threshold": urgent_threshold,
         "stair_thresholds": stair_thresholds,
         "weekly_reset_upgrade": weekly_reset_upgrade,
+        "false_429_fast_heal_enabled": false_429_fast_heal_enabled,
         "burn_through_seconds": burn_through_seconds,
         "extra_logs": get_extra_log_patterns(),
         "circuit_breaker": cb,

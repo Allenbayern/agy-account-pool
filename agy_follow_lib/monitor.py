@@ -617,3 +617,58 @@ def is_desktop_busy(idle_seconds=15, now=None):
         if lts is not None and (now - lts) < idle_seconds and lts <= (now + 5):
             return True, "active_stream"
     return False, "no_recent_stream"
+
+
+def is_cli_busy(idle_seconds=45, now=None, extra_logs=None):
+    """Fail-closed CLI activity guard inspecting CLI_LOG_DIR and extra_logs mtimes.
+
+    Returns (busy: bool, reason: str). Any recent log activity within idle_seconds,
+    unreadable log directory/file, or complete absence of CLI/extra logs is treated as busy.
+    """
+    now_ts = float(time.time() if now is None else now)
+    try:
+        idle_s = max(0.0, float(idle_seconds))
+    except (TypeError, ValueError):
+        idle_s = 45.0
+
+    paths = get_paths()
+    cli_dir = paths.get("CLI_LOG_DIR") or ""
+    seen = set()
+    log_files = []
+
+    if cli_dir and os.path.isdir(cli_dir):
+        try:
+            entries = os.listdir(cli_dir)
+        except OSError:
+            return True, "cli_log_dir_unreadable"
+        for name in entries:
+            if not name.endswith(".log"):
+                continue
+            p = os.path.join(cli_dir, name)
+            rp = os.path.realpath(p)
+            if rp not in seen:
+                seen.add(rp)
+                log_files.append(p)
+    elif cli_dir and os.path.exists(cli_dir):
+        return True, "cli_log_dir_invalid"
+
+    for pat in get_extra_log_patterns(extra_logs):
+        for p in _glob_extra_pattern(pat, now=now_ts):
+            rp = os.path.realpath(p)
+            if rp not in seen:
+                seen.add(rp)
+                log_files.append(p)
+
+    if not log_files:
+        return True, "no_cli_logs"
+
+    for p in log_files:
+        try:
+            st = os.stat(p)
+        except OSError:
+            return True, "cli_log_unreadable"
+        if not os.path.isfile(p):
+            continue
+        if (now_ts - float(st.st_mtime)) < idle_s:
+            return True, "cli_log_active"
+    return False, "cli_idle"
