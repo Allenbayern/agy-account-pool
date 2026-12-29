@@ -4,6 +4,7 @@
 import base64
 import datetime as _dt
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -385,6 +386,25 @@ def notify_macos(title, message):
         pass
 
 
+def _get_parent_proc_info(max_len=48):
+    """Return (ppid, sanitized_parent_comm) safely; never raises."""
+    try:
+        ppid = int(os.getppid())
+    except Exception:
+        ppid = -1
+    parent = "unknown"
+    if ppid > 0:
+        try:
+            with open("/proc/%d/comm" % ppid, "r", encoding="utf-8", errors="replace") as fh:
+                raw = fh.read().strip()
+            cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", raw).strip("_")
+            if cleaned:
+                parent = cleaned[:max_len]
+        except Exception:
+            parent = "unknown"
+    return ppid, parent
+
+
 def switch_desktop_and_cli(
     acct,
     state,
@@ -452,9 +472,10 @@ def switch_desktop_and_cli(
                 "%s -> %s (%s)" % (from_email or "?", want_email, trigger),
             )
 
+        ppid, parent_comm = _get_parent_proc_info()
         prefix = "CLI_SYNC" if cli_only else "DUAL_SYNC"
         log(
-            "%s %s -> %s (trigger=%s, cli_only=%s, backups=%d, hub_reload=%s)"
+            "%s %s -> %s (trigger=%s, cli_only=%s, backups=%d, hub_reload=%s, ppid=%d, parent=%s)"
             % (
                 prefix,
                 from_email,
@@ -463,6 +484,8 @@ def switch_desktop_and_cli(
                 cli_only,
                 cli_res.get("backups", 0),
                 "yes" if cli_res.get("hub_reload") else "no",
+                ppid,
+                parent_comm,
             )
         )
         return True, cli_res

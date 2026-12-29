@@ -1196,6 +1196,7 @@ def reconcile_cooldowns(
     tolerance_s=300,
     stairs=None,
     allow_false_429_heal=False,
+    emit_log=True,
 ):
     """Migrate legacy cross-group cooldowns and heal stale long locks contradicted by fresh snapshots."""
     now = now if now is not None else time.time()
@@ -1339,10 +1340,11 @@ def reconcile_cooldowns(
                 )
                 alias = account_alias(em_low)
                 if f429_ok:
-                    log(
-                        "FALSE_429_HEAL_ELIGIBLE acct=%s group=%s obs_count=%d span_s=%.0f fast_heal_enabled=%s"
-                        % (alias, norm_group, f429_obs_n, f429_span, bool(allow_false_429_heal))
-                    )
+                    if emit_log:
+                        log(
+                            "FALSE_429_HEAL_ELIGIBLE acct=%s group=%s obs_count=%d span_s=%.0f fast_heal_enabled=%s"
+                            % (alias, norm_group, f429_obs_n, f429_span, bool(allow_false_429_heal))
+                        )
                     if allow_false_429_heal:
                         if explicit_until > now:
                             entry["explicit_until"] = explicit_until
@@ -1361,7 +1363,20 @@ def reconcile_cooldowns(
                 else:
                     last_rej_r = entry.get("_last_f429_reject_reason")
                     last_rej_t = float(entry.get("_last_f429_reject_ts") or 0.0)
-                    if last_rej_r != f429_reason or (float(now) - last_rej_t) >= 300.0:
+                    _perm_rej = f429_reason in (
+                        "source_conflict",
+                        "explicit_until_active",
+                        "reason_not_whitelisted",
+                        "missing_set_at",
+                        "missing_locked_observed_ts",
+                        "locked_eff_not_healthy",
+                        "locked_w5h_not_healthy",
+                    )
+                    should_log_rej = emit_log and (
+                        last_rej_r != f429_reason
+                        or ((not _perm_rej) and (float(now) - last_rej_t) >= 300.0)
+                    )
+                    if should_log_rej:
                         entry["_last_f429_reject_reason"] = f429_reason
                         entry["_last_f429_reject_ts"] = float(now)
                         log(

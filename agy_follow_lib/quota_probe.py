@@ -163,7 +163,7 @@ def _load_readonly_pool_context(group="gemini", threshold=None, cli_only=False, 
     stair_enabled = bool(stairs)
     score_threshold = stairs[0] if stair_enabled else float(threshold)
 
-    reconcile_cooldowns(work_state, by_email, group, score_threshold, now=now, stairs=stairs)
+    reconcile_cooldowns(work_state, by_email, group, score_threshold, now=now, stairs=stairs, emit_log=False)
     if stair_enabled:
         reconcile_gemini_stages(work_state, by_email, stairs, now=now)
     cds = work_state.get("account_cooldowns") or {}

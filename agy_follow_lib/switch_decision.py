@@ -313,7 +313,7 @@ def run_jit(args):
                 jit_burn_s = int(getattr(args, "burn_through_seconds", STAIR_BURN_THROUGH_SECONDS))
                 jit_stair_enabled = bool(jit_stairs)
                 jit_threshold = jit_stairs[0] if jit_stair_enabled else args.threshold
-                healed = reconcile_cooldowns(state, by_email, args.group, jit_threshold, now=now, stairs=jit_stairs)
+                healed = reconcile_cooldowns(state, by_email, args.group, jit_threshold, now=now, stairs=jit_stairs, emit_log=False)
                 cds = state.get("account_cooldowns") or {}
                 stage_resets = reconcile_gemini_stages(state, by_email, jit_stairs, now=now) if jit_stair_enabled else []
                 if healed:
@@ -368,7 +368,7 @@ def run_jit(args):
             jit_burn_s = int(getattr(args, "burn_through_seconds", STAIR_BURN_THROUGH_SECONDS))
             jit_stair_enabled = bool(jit_stairs)
             jit_threshold = jit_stairs[0] if jit_stair_enabled else args.threshold
-            healed = reconcile_cooldowns(state, by_email, args.group, jit_threshold, now=now2, stairs=jit_stairs)
+            healed = reconcile_cooldowns(state, by_email, args.group, jit_threshold, now=now2, stairs=jit_stairs, emit_log=False)
             cds = state.get("account_cooldowns") or {}
             stage_resets = reconcile_gemini_stages(state, by_email, jit_stairs, now=now2) if jit_stair_enabled else []
             if healed:
@@ -844,6 +844,7 @@ def evaluate_pool_once(
             now=now,
             stairs=stairs if stair_enabled else None,
             allow_false_429_heal=bool(get_effective_policy().get("false_429_fast_heal_enabled", False)),
+            emit_log=not dry_run,
         )
         cds = work_state.get("account_cooldowns") or {}
         if healed and not dry_run:
