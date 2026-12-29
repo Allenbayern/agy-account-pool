@@ -298,6 +298,89 @@ class TestWorkLeaseProduction(WorkLeaseSandboxMixin, unittest.TestCase):
         lp = Path(config.get_paths()["WORK_LEASE_PATH"])
         self.assertEqual(lp.stat().st_mode & 0o777, 0o600)
 
+    def test_digest_change_without_lease_rebases_instead_of_quarantine(self) -> None:
+        acq = self.mgr.acquire("t-rebase", holder_pid=101, holder_pgid=101, expected_scope_unit="ruoyu-wl-t1.scope")
+        self.assertTrue(acq["ok"])
+        self._set_scope_empty()
+        rel = self.mgr.release(acq["lease_id"], acq["lease_token"], generation=acq["generation"])
+        self.assertTrue(rel["ok"])
+        self.assertEqual(self.mgr.status()["state"], "NONE")
+
+        # External credential write while no lease is held (operator / CLI token refresh)
+        self._simulate_external_cred_write(self.a2_ok["email"])
+        gate = work_lease.gate_switch_locked("daemon:evaluate_pool_once")
+        self.assertTrue(gate["allowed"], gate)
+        st = self.mgr.status()
+        self.assertFalse(st["unmanaged_drift_alert"])
+        self.assertEqual(st["state"], "NONE")
+        self.assertEqual(st["current_account_alias"], config.account_alias(self.a2_ok["email"]))
+
+    def test_digest_change_with_active_lease_still_quarantines(self) -> None:
+        acq = self.mgr.acquire("t-drift", holder_pid=101, holder_pgid=101, expected_scope_unit="ruoyu-wl-t1.scope")
+        self.assertTrue(acq["ok"])
+        self._simulate_external_cred_write(self.a2_ok["email"])
+        gate = work_lease.gate_switch_locked("daemon:evaluate_pool_once")
+        self.assertFalse(gate["allowed"])
+        self.assertEqual(gate["reason"], "work_lease_hold:quarantined")
+        self.assertEqual(gate["quarantine_reason"], "external_writer_drift_detected")
+        st = self.mgr.status()
+        self.assertEqual(st["state"], "QUARANTINED")
+        self.assertEqual(st["work_lease"]["quarantine_reason"], "external_writer_drift_detected")
+
+    def test_access_token_rotation_with_active_lease_does_not_quarantine(self) -> None:
+        acq = self.mgr.acquire("t-rot", holder_pid=101, holder_pgid=101, expected_scope_unit="ruoyu-wl-t1.scope")
+        self.assertTrue(acq["ok"])
+        paths = config.get_paths()
+        for key in ("OAUTH_CREDS", "CLI_TOKEN", "JETSKI_TOKEN", "ANTIGRAVITY_TOKEN"):
+            p = Path(paths[key])
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(data.get("token"), dict):
+                data["token"]["access_token"] = "ROTATED_access"
+                data["token"]["expires_in"] = 3599
+                data["token"]["expiry"] = "2099-01-01T00:00:00Z"
+            else:
+                data["access_token"] = "ROTATED_access"
+                data["expiry_date"] = 999999
+            p.write_text(json.dumps(data), encoding="utf-8")
+        st = self.mgr.status()
+        self.assertEqual(st["state"], "ACTIVE")
+        self.assertEqual(st["work_lease"]["state"], "ACTIVE")
+        gate = work_lease.gate_switch_locked("daemon:evaluate_pool_once")
+        self.assertEqual(gate["reason"], "work_lease_hold:active")
+
+    def _simulate_external_cred_write(self, email: str) -> None:
+        paths = config.get_paths()
+        tok = {
+            "token": {
+                "access_token": "EXT_access",
+                "token_type": "Bearer",
+                "refresh_token": "EXT_refresh_" + email,
+                "expiry": "2099-01-01T00:00:00Z",
+                "expires_in": 3600,
+            },
+            "auth_method": "consumer",
+            "id_token_email": email,
+            "id_token": _make_jwt(email),
+        }
+        for key in ("CLI_TOKEN", "JETSKI_TOKEN", "ANTIGRAVITY_TOKEN"):
+            Path(paths[key]).write_text(json.dumps(tok), encoding="utf-8")
+        Path(paths["OAUTH_CREDS"]).write_text(
+            json.dumps(
+                {
+                    "access_token": "EXT_access",
+                    "refresh_token": "EXT_refresh_" + email,
+                    "token_type": "Bearer",
+                    "expiry_date": 9999999999,
+                    "id_token": _make_jwt(email),
+                    "scope": "s",
+                }
+            ),
+            encoding="utf-8",
+        )
+        Path(paths["GOOGLE_ACCOUNTS"]).write_text(
+            json.dumps({"active": email, "old": []}), encoding="utf-8"
+        )
+
     def test_i3_setsid_escape_parent_dead_and_drain_release(self) -> None:
         acq = self.mgr.acquire("t-esc", holder_pid=101, holder_pgid=101, expected_scope_unit="ruoyu-wl-t1.scope")
         self.assertTrue(acq["ok"])

@@ -81,6 +81,7 @@ class TestLowQuotaRefreshAndStair05(unittest.TestCase):
                 "AGY_FOLLOW_CONFIG": os.path.join(self.root, "config.json"),
                 "AGY_FOLLOW_LOG_PATH": os.path.join(self.root, "follow.log"),
                 "AGY_STATE_PATH": os.path.join(self.root, "state.json"),
+                "AGY_ACTIVE_QUOTA_SNAPSHOT_PATH": os.path.join(self.root, "active-quota-snapshot.json"),
                 "AGY_LOCK_PATH": os.path.join(self.root, "follow.lock"),
                 "AGY_FOLLOW_QUIET": "1",
                 "AGY_NO_NOTIFY": "1",

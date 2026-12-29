@@ -140,6 +140,7 @@ class TestDualModelEntitlementGate(unittest.TestCase):
             "AGY_FOLLOW_GEMINI_DIR": self.gemini,
             "AGY_FOLLOW_CONFIG": self.cfg_path,
             "AGY_STATE_PATH": self.state_path,
+            "AGY_ACTIVE_QUOTA_SNAPSHOT_PATH": os.path.join(self.root, "active-quota-snapshot.json"),
             "AGY_LOCK_PATH": self.lock_path,
             "AGY_FOLLOW_LOG_PATH": self.log_path,
             "AGY_DESKTOP_LS_LOG": os.path.join(self.root, "ls.log"),

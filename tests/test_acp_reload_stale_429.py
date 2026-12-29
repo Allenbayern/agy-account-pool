@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Tests for quota snapshot, rollback guard/audit, 0.15 threshold, and hardened stale ACP 429 breaker."""
 
+import base64
 import importlib.machinery
 import importlib.util
 import io
@@ -22,7 +23,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from agy_follow_lib import config, engine, low_quota_refresh, switcher  # noqa: E402
+from agy_follow_lib import config, engine, low_quota_refresh, switcher, work_lease  # noqa: E402
 
 ACP_RELOAD_PATH = Path("/home/allen/.local/bin/agy-acp-reload")
 
@@ -381,6 +382,106 @@ class TestPoolThresholdAndRollbackGuard(unittest.TestCase):
         snap_after = json.loads(raw)
         self.assertEqual(snap_after["switch_epoch"], float(now + 24))
         self.assertEqual(snap_after["active_acct"], config.account_alias("gen4@example.com"))
+
+    def test_write_active_quota_snapshot_self_heals_future_epoch_poison(self):
+        now = int(time.time())
+        # Simulate a fake-clock smoke test that poisoned the real state path.
+        self.snap_path.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "active_acct": "acct-deadbeef",
+                    "effective_frac": 0.8,
+                    "gemini_5h_frac": 0.8,
+                    "sampled_at": "2027-01-15T08:01:35Z",
+                    "sampled_epoch": 1800000095.0,
+                    "switch_ts": "2027-01-15T08:01:35Z",
+                    "switch_epoch": 1800000095.0,
+                    "source": "pool_eval",
+                }
+            ),
+            encoding="utf-8",
+        )
+        res = config.write_active_quota_snapshot(
+            "real@example.com",
+            {"effective_frac": 0.42, "w5h_frac": 0.42, "group_name": "Gemini"},
+            work_state={"last_switch_ts": now - 30, "last_switch": {"to": "real@example.com", "ts": now - 30}},
+            now=now,
+            source="pool_eval",
+        )
+        self.assertIsNotNone(res)
+        snap = json.loads(self.snap_path.read_text(encoding="utf-8"))
+        self.assertEqual(snap["active_acct"], config.account_alias("real@example.com"))
+        self.assertEqual(snap["switch_epoch"], float(now - 30))
+        self.assertEqual(snap["sampled_epoch"], float(now))
+
+        # A fake/future clock write must be rejected and must not touch the file.
+        before = self.snap_path.read_text(encoding="utf-8")
+        bad = config.write_active_quota_snapshot(
+            "fake@example.com",
+            {"effective_frac": 0.9, "w5h_frac": 0.9, "group_name": "Gemini"},
+            work_state={"last_switch_ts": now + 99999, "last_switch": {"to": "fake@example.com", "ts": now + 99999}},
+            now=now + 99999,
+            source="pool_eval",
+        )
+        self.assertIsNone(bad)
+        self.assertEqual(self.snap_path.read_text(encoding="utf-8"), before)
+
+    def _write_fake_credentials(self, email, refresh="refresh-1", access="access-1", exp=111):
+        def _jwt(em, expiry):
+            hdr = base64.urlsafe_b64encode(b'{"alg":"none"}').decode("ascii").rstrip("=")
+            pay = base64.urlsafe_b64encode(
+                json.dumps({"email": em, "exp": expiry}).encode("utf-8")
+            ).decode("ascii").rstrip("=")
+            return "%s.%s.sig" % (hdr, pay)
+
+        token = {
+            "token": {
+                "access_token": access,
+                "token_type": "Bearer",
+                "refresh_token": refresh,
+                "expiry": "2026-01-01T00:00:00Z",
+                "expires_in": 3600,
+            },
+            "auth_method": "consumer",
+            "id_token_email": email,
+            "id_token": _jwt(email, exp),
+        }
+        (self.gemini / "oauth_creds.json").write_text(
+            json.dumps(
+                {
+                    "access_token": access,
+                    "refresh_token": refresh,
+                    "token_type": "Bearer",
+                    "expiry_date": exp,
+                    "id_token": _jwt(email, exp),
+                    "scope": "s",
+                }
+            ),
+            encoding="utf-8",
+        )
+        (self.gemini / "google_accounts.json").write_text(
+            json.dumps({"active": email, "old": []}), encoding="utf-8"
+        )
+        for rel in (
+            "antigravity-cli/antigravity-oauth-token",
+            "jetski-standalone-oauth-token",
+            "antigravity/antigravity-oauth-token",
+        ):
+            (self.gemini / rel).write_text(json.dumps(token), encoding="utf-8")
+
+    def test_credentials_digest_ignores_access_token_rotation(self):
+        self._write_fake_credentials("stable@example.com", refresh="r-1", access="a-1", exp=111)
+        d1 = work_lease.compute_cli_credentials_digest()
+        self.assertIsNotNone(d1)
+        # Normal hourly OAuth refresh: only volatile access tokens / expiry rotate.
+        self._write_fake_credentials("stable@example.com", refresh="r-1", access="a-2", exp=999)
+        self.assertEqual(work_lease.compute_cli_credentials_digest(), d1)
+        # Identity change (refresh token rotation or account switch) must change the digest.
+        self._write_fake_credentials("stable@example.com", refresh="r-2", access="a-3", exp=999)
+        self.assertNotEqual(work_lease.compute_cli_credentials_digest(), d1)
+        self._write_fake_credentials("other@example.com", refresh="r-2", access="a-3", exp=999)
+        self.assertNotEqual(work_lease.compute_cli_credentials_digest(), d1)
 
     def test_cursor_rollback_guard_blocks_external_overwrite_and_audits(self):
         now = int(time.time())

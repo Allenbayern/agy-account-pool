@@ -38,6 +38,10 @@ from .config import (
 )
 
 SCHEMA_VERSION = 1
+# v2: the drift digest only hashes stable identity fields (email / refresh_token).
+# Access tokens and expiry rotate on every normal OAuth refresh and must never be
+# treated as an external writer touching credentials.
+CRED_DIGEST_VERSION = 2
 
 _VALID_LEASE_STATES = frozenset({"ACTIVE", "DRAINING", "QUARANTINED"})
 _STICKY_QUARANTINE_REASONS = frozenset({
@@ -598,6 +602,10 @@ def _validate_lease_store(data: Any) -> Dict[str, Any]:
         raise StateCorruptionError("invalid_unmanaged_drift_alert")
     if not isinstance(data.get("credentials_sha256"), str) or len(data["credentials_sha256"]) != 64:
         raise StateCorruptionError("invalid_credentials_sha256")
+    if "cred_digest_version" in data:
+        cdv = data.get("cred_digest_version")
+        if not isinstance(cdv, int) or isinstance(cdv, bool) or cdv < 1:
+            raise StateCorruptionError("invalid_cred_digest_version")
     expected_ck = _compute_state_checksum(data)
     if not isinstance(data.get("state_checksum"), str) or not hmac.compare_digest(data["state_checksum"], expected_ck):
         raise StateCorruptionError("state_checksum_mismatch")
@@ -651,7 +659,43 @@ def _validate_lease_store(data: Any) -> Dict[str, Any]:
     return data
 
 
+def _project_credential_file(name: str, data: Any) -> Optional[Any]:
+    """Stable identity projection of a credential file (volatile OAuth fields excluded)."""
+    if not isinstance(data, dict):
+        return None
+    if name == "google_accounts.json":
+        old = data.get("old")
+        return {
+            "active": str(data.get("active") or "").strip().lower(),
+            "old": sorted(str(x).strip().lower() for x in old) if isinstance(old, list) else [],
+        }
+    token_block = data.get("token") if isinstance(data.get("token"), dict) else None
+    tok = token_block if token_block is not None else data
+    if "refresh_token" not in tok and "refresh_token" not in data:
+        return None
+    email = data.get("id_token_email")
+    if not email:
+        id_token = data.get("id_token") or tok.get("id_token")
+        if isinstance(id_token, str) and id_token:
+            from .switcher import extract_id_token_email
+
+            email = extract_id_token_email(id_token)
+    return {
+        "refresh_token": str(tok.get("refresh_token") or data.get("refresh_token") or ""),
+        "email": str(email or "").strip().lower(),
+    }
+
+
 def compute_cli_credentials_digest(paths_dict: Optional[Dict[str, str]] = None) -> Optional[str]:
+    """Identity-only digest used for external-writer drift detection.
+
+    Only identity-bearing fields participate (active email, refresh_token, id_token
+    email). Volatile fields (access_token / expiry / raw id_token) are intentionally
+    excluded: the CLI rotates them hourly on normal OAuth refresh, which used to
+    trigger false `external_writer_drift_detected` quarantines and freeze all
+    auto-switching. Unparseable files fall back to raw bytes so corruption is still
+    detected.
+    """
     paths = paths_dict or get_paths()
     bundle = sorted(
         (
@@ -664,16 +708,31 @@ def compute_cli_credentials_digest(paths_dict: Optional[Dict[str, str]] = None) 
         key=lambda p: str(p),
     )
     h = hashlib.sha256()
+    h.update(("cred-digest-v%d\n" % CRED_DIGEST_VERSION).encode("utf-8"))
     for p in bundle:
         h.update(p.name.encode("utf-8"))
         h.update(b"\x00")
-        if p.exists():
-            try:
-                h.update(p.read_bytes())
-            except OSError:
-                return None
-        else:
+        if not p.exists():
             h.update(b"<MISSING>")
+            h.update(b"\n")
+            continue
+        try:
+            raw = p.read_bytes()
+        except OSError:
+            return None
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except Exception:
+            data = None
+        proj = _project_credential_file(p.name, data) if data is not None else None
+        if proj is None:
+            h.update(b"raw\x00")
+            h.update(raw)
+        else:
+            h.update(b"proj\x00")
+            h.update(
+                json.dumps(proj, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            )
         h.update(b"\n")
     return h.hexdigest()
 
@@ -746,6 +805,7 @@ class WorkLeaseManager:
             "current_account_alias": alias,
             "current_account_email_sha256": email_sha,
             "credentials_sha256": cred_sha,
+            "cred_digest_version": CRED_DIGEST_VERSION,
             "unmanaged_drift_alert": False,
             "work_lease": None,
         }
@@ -795,18 +855,42 @@ class WorkLeaseManager:
         lease = store.get("work_lease")
 
         actual_sha = self._compute_credentials_digest()
-        if actual_sha is None or actual_sha != store["credentials_sha256"]:
-            if lease is not None and lease.get("quarantine_reason") != "external_writer_drift_detected":
-                lease["state"] = "QUARANTINED"
-                lease["quarantine_reason"] = "external_writer_drift_detected"
-                lease.setdefault("alerts", []).append("external_writer_drift_detected")
-                mutated = True
-                log("WORK_LEASE_DRIFT_QUARANTINE lease_id=%s" % lease["lease_id"])
-            elif lease is None and not store.get("unmanaged_drift_alert"):
-                store["unmanaged_drift_alert"] = True
+        digest_version_stale = store.get("cred_digest_version") != CRED_DIGEST_VERSION
+        if digest_version_stale:
+            # Digest algorithm upgrade: re-anchor silently, never treat as drift.
+            if actual_sha:
+                store["credentials_sha256"] = actual_sha
+                alias, email_sha = self._get_current_identity()
+                store["current_account_alias"] = alias
+                store["current_account_email_sha256"] = email_sha
+            store["cred_digest_version"] = CRED_DIGEST_VERSION
+            if lease is None and store.get("unmanaged_drift_alert"):
+                store["unmanaged_drift_alert"] = False
+            mutated = True
+            log(
+                "WORK_LEASE_DIGEST_UPGRADED version=%d acct=%s"
+                % (CRED_DIGEST_VERSION, store.get("current_account_alias") or "?")
+            )
+        elif actual_sha is None or actual_sha != store["credentials_sha256"]:
+            if lease is not None:
+                if lease.get("quarantine_reason") != "external_writer_drift_detected":
+                    lease["state"] = "QUARANTINED"
+                    lease["quarantine_reason"] = "external_writer_drift_detected"
+                    lease.setdefault("alerts", []).append("external_writer_drift_detected")
+                    mutated = True
+                    log("WORK_LEASE_DRIFT_QUARANTINE lease_id=%s" % lease["lease_id"])
+            elif actual_sha is not None:
+                # No lease in flight: an external credential write is not a protocol
+                # violation. Re-anchor the baseline instead of permanently quarantining.
+                store["credentials_sha256"] = actual_sha
+                alias, email_sha = self._get_current_identity()
+                store["current_account_alias"] = alias
+                store["current_account_email_sha256"] = email_sha
                 store.pop("last_clean_reclaim", None)
+                if store.get("unmanaged_drift_alert"):
+                    store["unmanaged_drift_alert"] = False
                 mutated = True
-                log("WORK_LEASE_UNMANAGED_DRIFT_DETECTED")
+                log("WORK_LEASE_BASELINE_REBASED reason=no_active_lease acct=%s" % alias)
 
         if lease is None:
             return mutated, None
@@ -1062,10 +1146,17 @@ class WorkLeaseManager:
 
             actual_sha = self._compute_credentials_digest()
             if actual_sha is None or actual_sha != store["credentials_sha256"]:
-                store["unmanaged_drift_alert"] = True
+                if actual_sha is None:
+                    return {"ok": False, "rc": 6, "reason": "credentials_unreadable"}
+                # No lease is active here (checked above): re-anchor instead of quarantining.
+                alias, email_sha = self._get_current_identity()
+                store["credentials_sha256"] = actual_sha
+                store["current_account_alias"] = alias
+                store["current_account_email_sha256"] = email_sha
+                store["cred_digest_version"] = CRED_DIGEST_VERSION
+                store["unmanaged_drift_alert"] = False
                 self._save_store_locked(store)
-                log("WORK_LEASE_UNMANAGED_DRIFT_DETECTED entrypoint=acquire")
-                return {"ok": False, "rc": 6, "reason": "external_writer_drift_detected"}
+                log("WORK_LEASE_BASELINE_REBASED reason=acquire acct=%s" % alias)
 
             cur_alias, cur_email_sha = self._get_current_identity()
             if expected_account_alias and expected_account_alias != cur_alias:
@@ -1339,18 +1430,9 @@ class WorkLeaseManager:
 
             lease = store.get("work_lease")
             if lease is None:
-                actual_sha = self._compute_credentials_digest()
-                if actual_sha is None or actual_sha != store["credentials_sha256"]:
-                    store["unmanaged_drift_alert"] = True
-                    store.pop("last_clean_reclaim", None)
+                mutated, _ = self._reconcile_locked(store)
+                if mutated:
                     self._save_store_locked(store)
-                    log("WORK_LEASE_UNMANAGED_DRIFT_DETECTED entrypoint=release")
-                    return {
-                        "ok": False,
-                        "rc": 6,
-                        "status": "quarantined_cannot_release",
-                        "reason": "external_writer_drift_detected",
-                    }
                 if store.get("unmanaged_drift_alert"):
                     store.pop("last_clean_reclaim", None)
                     return {
@@ -1462,6 +1544,7 @@ class WorkLeaseManager:
                     "current_account_alias": alias,
                     "current_account_email_sha256": email_sha,
                     "credentials_sha256": actual_sha,
+                    "cred_digest_version": CRED_DIGEST_VERSION,
                     "unmanaged_drift_alert": False,
                     "work_lease": None,
                 }
@@ -1506,6 +1589,7 @@ class WorkLeaseManager:
             store["credentials_sha256"] = actual_sha
             store["current_account_alias"] = alias
             store["current_account_email_sha256"] = email_sha
+            store["cred_digest_version"] = CRED_DIGEST_VERSION
             store["unmanaged_drift_alert"] = False
             store["work_lease"] = None
             store["generation"] = int(store["generation"]) + 1
@@ -1597,7 +1681,7 @@ class WorkLeaseManager:
             store = self._load_store_locked(create_if_missing=False)
         except StateCorruptionError:
             return
-        if store is None or store.get("work_lease") is not None or store.get("unmanaged_drift_alert"):
+        if store is None or store.get("work_lease") is not None:
             return
         actual_sha = self._compute_credentials_digest()
         if actual_sha:
@@ -1605,6 +1689,8 @@ class WorkLeaseManager:
             store["credentials_sha256"] = actual_sha
             store["current_account_alias"] = alias
             store["current_account_email_sha256"] = email_sha
+            store["cred_digest_version"] = CRED_DIGEST_VERSION
+            store["unmanaged_drift_alert"] = False
             self._save_store_locked(store)
 
 

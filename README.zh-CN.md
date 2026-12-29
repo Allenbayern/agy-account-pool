@@ -118,6 +118,15 @@ python3 -m unittest discover -s tests -v
 ./uninstall.sh
 ```
 
+## 冒烟测试 / 状态路径隔离（必须遵守）
+
+任何临时冒烟测试或验收脚本，只要调用 `write_active_quota_snapshot()` 或
+`evaluate_pool_once(..., dry_run=False)`，都必须用 `AGY_ACTIVE_QUOTA_SNAPSHOT_PATH`
+（以及 `AGY_STATE_PATH` / `AGY_FOLLOW_HOME`）把状态文件指到临时目录，**严禁**写入生产路径
+`~/.local/state/agy-account-follow/active-quota-snapshot.json`。曾有用假时钟的冒烟测试写坏
+快照防回滚 epoch，导致自动切号静默失效。现在有两道兜底：写入时间比墙钟超前 300s 以上直接拒绝
+（`SNAPSHOT_WRITE_REJECTED`）；读到未来 epoch 快照自动重置（`SNAPSHOT_CORRUPT_EPOCH_RESET`）。
+
 ## 安全与免责声明
 
 - `status` / `quota` / `--check` 纯本地只读；双模型硬门禁仅在核验/导入/守护同步时使用本机已有 OAuth 授权调用原生账号级只读接口 `fetchAvailableModels`（绝不切换全局账号，无遥测上传）。

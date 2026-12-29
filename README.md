@@ -117,6 +117,17 @@ python3 -m unittest discover -s tests -v
 ./uninstall.sh
 ```
 
+## Smoke-test / state-path isolation (required)
+
+Any ad-hoc smoke test or acceptance script that calls `write_active_quota_snapshot()` or
+`evaluate_pool_once(..., dry_run=False)` MUST point state files at a temp directory via
+`AGY_ACTIVE_QUOTA_SNAPSHOT_PATH` (plus `AGY_STATE_PATH` / `AGY_FOLLOW_HOME`) and must never
+write to the production `~/.local/state/agy-account-follow/active-quota-snapshot.json`.
+Writing with a fake clock used to poison the snapshot's anti-rollback epoch and silently
+freeze all auto-switching. Two guards now backstop this: writes whose `now` is >300s ahead of
+wall clock are rejected (`SNAPSHOT_WRITE_REJECTED`), and future-epoch snapshots are reset on
+read (`SNAPSHOT_CORRUPT_EPOCH_RESET`).
+
 ## Security, Privacy & Disclaimer
 
 - Operates strictly locally for read-only `status`/`quota`/`--check`; `verify-models` and daemon entitlement checks query only the native per-account `fetchAvailableModels` endpoint using existing local OAuth authorization (no telemetry).

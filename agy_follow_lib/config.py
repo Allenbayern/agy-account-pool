@@ -45,6 +45,10 @@ WORK_LEASE_STOP_RESERVE_SECONDS = 60
 WORK_LEASE_RENEW_STEP_SECONDS = 600
 
 DEFAULT_GEMINI_STAIR_THRESHOLDS = (0.20, 0.10, 0.05, 0.00)
+# Matches agy-acp-reload's freshness tolerance (60s). A snapshot epoch further
+# in the future than this is a fake-clock artifact (e.g. smoke test writing to
+# the real state path) and is reset/overwritten instead of trusted.
+SNAPSHOT_MAX_EPOCH_SKEW_SECONDS = 60.0
 DEFAULT_THRESHOLD = 0.0
 DEFAULT_URGENT_THRESHOLD = 0.0
 DEFAULT_STAIR_THRESHOLDS = "off"
@@ -734,6 +738,13 @@ def write_active_quota_snapshot(
     sampled_at = _format_iso_utc(now_ts)
     src_label = str(source or "pool_eval")
     target = path or get_paths()["ACTIVE_QUOTA_SNAPSHOT_PATH"]
+    if now_ts > time.time() + SNAPSHOT_MAX_EPOCH_SKEW_SECONDS:
+        # Never let a fake/future clock poison the real snapshot file.
+        log(
+            "SNAPSHOT_WRITE_REJECTED reason=now_in_future acct=%s now=%.3f wall=%.3f source=%s"
+            % (active_acct, now_ts, time.time(), src_label)
+        )
+        return None
     guarded = (
         expected_active_acct is not None
         or expected_switch_epoch is not None
@@ -752,6 +763,25 @@ def write_active_quota_snapshot(
                 existing_sw_epoch = _parse_nonneg_epoch(existing.get("switch_epoch"))
                 existing_active_acct = _normalize_acct_alias(existing.get("active_acct"))
                 existing_sampled_epoch = _parse_nonneg_epoch(existing.get("sampled_epoch"))
+                if (
+                    existing_sw_epoch > now_ts + SNAPSHOT_MAX_EPOCH_SKEW_SECONDS
+                    or existing_sampled_epoch > now_ts + SNAPSHOT_MAX_EPOCH_SKEW_SECONDS
+                ):
+                    # Corrupted/future snapshot (e.g. fake-clock smoke write): drop its
+                    # anti-rollback guards so real refreshes can self-heal.
+                    log(
+                        "SNAPSHOT_CORRUPT_EPOCH_RESET acct=%s snap_sw=%.3f snap_sampled=%.3f now=%.3f source=%s"
+                        % (
+                            active_acct,
+                            existing_sw_epoch,
+                            existing_sampled_epoch,
+                            now_ts,
+                            src_label,
+                        )
+                    )
+                    existing_sw_epoch = 0.0
+                    existing_active_acct = ""
+                    existing_sampled_epoch = 0.0
 
             if guarded:
                 if expected_active_acct is not None:

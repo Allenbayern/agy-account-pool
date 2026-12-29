@@ -103,6 +103,7 @@ class TestPhase4aModularAndContracts(unittest.TestCase):
         os.environ["AGY_FOLLOW_LOG_PATH"] = os.path.join(self.tmp, "follow.log")
         os.environ["AGY_LOCK_PATH"] = os.path.join(self.tmp, "follow.lock")
         os.environ["AGY_STATE_PATH"] = os.path.join(self.tmp, "state.json")
+        os.environ["AGY_ACTIVE_QUOTA_SNAPSHOT_PATH"] = os.path.join(self.tmp, "active-quota-snapshot.json")
         os.environ["AGY_FOLLOW_CONFIG"] = os.path.join(self.tmp, "config.json")
         os.environ["AGY_DESKTOP_LS_LOG"] = os.path.join(self.tmp, "ls.log")
         os.environ["AGY_FOLLOW_QUIET"] = "1"

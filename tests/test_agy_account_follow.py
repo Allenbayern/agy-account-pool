@@ -107,6 +107,7 @@ class TestAgyAccountPool(unittest.TestCase):
             "AGY_AT_BIN": self.at_bin,
             "AGY_LOCK_PATH": self.lock_path,
             "AGY_STATE_PATH": self.state_path,
+            "AGY_ACTIVE_QUOTA_SNAPSHOT_PATH": os.path.join(self.root, "active-quota-snapshot.json"),
             "AGY_FOLLOW_CONFIG": self.cfg_path,
             "AGY_NO_NOTIFY": "1",
             "AGY_NO_RELOAD_SIGNAL": "1",
