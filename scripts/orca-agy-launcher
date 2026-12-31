@@ -86,7 +86,7 @@ if [ -n "$EVENT_LOG" ]; then
     --stale-quota-sec 300 \
     --unknown-cap 0 \
     --sync-interval 5 \
-    --wait-timeout 300 \
+    --wait-timeout 600 \
     --event-log "$EVENT_LOG" \
     -- "$REAL_AGY" "$@"
 else
@@ -96,6 +96,6 @@ else
     --stale-quota-sec 300 \
     --unknown-cap 0 \
     --sync-interval 5 \
-    --wait-timeout 300 \
+    --wait-timeout 600 \
     -- "$REAL_AGY" "$@"
 fi
