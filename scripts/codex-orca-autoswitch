@@ -293,11 +293,35 @@ def run_once(args, *, runner=subprocess.run, now: Optional[float] = None) -> Dic
     accounts, active_id = load_orca_accounts(Path(args.orca_cli), runner=runner)
     snapshots = scan_rollout_rate_limits(Path(args.sessions_dir), now_ts, scan_days=args.scan_days)
     rows = build_table(accounts, active_id, snapshots, now_ts)
+    # Record any observed active-account change (covers manual `orca account select`
+    # too) so downstream consumers (pool44 astra guard) know a switch just happened.
+    active_row = next((r for r in rows if r.get("active")), None)
+    prev_active_id = state.get("last_active_id")
+    observed_change = bool(active_row and prev_active_id and prev_active_id != active_row.get("id"))
+    if observed_change:
+        state["last_switch_ts"] = now_ts
+        state["last_switch_to"] = {
+            "id": active_row.get("id"),
+            "email": active_row.get("email"),
+            "short": active_row.get("short"),
+            "score": active_row.get("score"),
+        }
+        state["last_switch_source"] = "observed_active_change"
+        _append_log(Path(args.state_dir) / "switch-log.jsonl", {
+            "ts": now_ts,
+            "event": "observed_active_change",
+            "from_id": prev_active_id,
+            "to": state["last_switch_to"],
+        })
+    if active_row:
+        state["last_active_id"] = active_row.get("id")
+
     decision = decide(
         rows, now=now_ts, out_pct=args.out_pct, in_pct=args.in_pct,
         cooldown_sec=args.cooldown, max_per_day=args.max_per_day, state=state,
     )
-    result: Dict[str, Any] = {"ts": now_ts, "decision": decision, "accounts": rows}
+    result: Dict[str, Any] = {"ts": now_ts, "decision": decision, "accounts": rows,
+                              "observed_active_change": observed_change}
 
     if decision.get("action") == "switch" and not args.dry_run:
         target = decision["to"]["id"]

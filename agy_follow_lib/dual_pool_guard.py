@@ -43,6 +43,9 @@ DEFAULT_NEON_SNAPSHOT = Path(
 DEFAULT_ASTRA_STATE = Path(
     os.path.expanduser("~/.local/share/codex-usage-monitor/state.json")
 )
+DEFAULT_ORCA_AUTOSWITCH_STATE = Path(
+    os.path.expanduser("~/.local/state/codex-orca-autoswitch/state.json")
+)
 
 AUTHORIZED_SWITCH_MECHANISMS: Dict[str, Dict[str, Any]] = {
     "neon": {
@@ -1842,6 +1845,23 @@ def read_live_neon_quota(snapshot_path: Optional[Path] = None) -> Dict[str, Any]
     }
 
 
+def read_orca_autoswitch_hint(state_path: Optional[Path] = None) -> Dict[str, Any]:
+    """Last Orca codex account switch made by codex-orca-autoswitch (redacted, optional)."""
+    p = Path(state_path) if state_path is not None else DEFAULT_ORCA_AUTOSWITCH_STATE
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    to = raw.get("last_switch_to") if isinstance(raw.get("last_switch_to"), dict) else {}
+    short = str(to.get("short") or "")
+    ts = raw.get("last_switch_ts")
+    if not short or not _is_finite_num(ts):
+        return {}
+    return {"short": short, "ts": float(ts)}
+
+
 def read_live_astra_quota(state_path: Optional[Path] = None) -> Dict[str, Any]:
     """Read redacted live Astra quota from codex-usage-monitor state.json (no sessions/emails)."""
     p = Path(state_path) if state_path is not None else DEFAULT_ASTRA_STATE
@@ -1855,6 +1875,33 @@ def read_live_astra_quota(state_path: Optional[Path] = None) -> Dict[str, Any]:
         return {"ok": False, "reason": "monitor_state_invalid", "source_path": str(p)}
     rem = _clamp_pct(raw.get("account_5h_remaining_pct"))
     sampled = float(raw["account_5h_snapshot_ts"]) if _is_finite_num(raw.get("account_5h_snapshot_ts")) else None
+    # After an Orca account switch, the monitor still reports the OLD account's
+    # quota until the first turn on the new account lands a fresh rate_limits
+    # snapshot. Treat that stale-account snapshot as unknown so the guard's
+    # probe allowance (codex launcher --unknown-cap 1) lets one turn through
+    # instead of deadlocking on the old account's quota_low pause.
+    hint = read_orca_autoswitch_hint()
+    monitor_short = redact_alias(raw.get("account_short") or "")
+    if (
+        hint
+        and monitor_short
+        and monitor_short != hint["short"]
+        and (sampled is None or sampled < hint["ts"])
+    ):
+        return {
+            "ok": False,
+            "pool": "astra",
+            "account_alias": hint["short"],
+            "remaining_pct": None,
+            "sampled_epoch": None,
+            "resets_at": None,
+            "source": "orca_account_switch_pending",
+            "is_stale": True,
+            "external_paused": False,
+            "external_pause_reason": "",
+            "observed_active_astra_windows": int(raw.get("current_active_astra_count") or 0),
+            "source_path": str(p),
+        }
     is_stale = bool(raw.get("account_5h_is_stale"))
     status_str = str(raw.get("account_status") or "")
     hard_paused = bool(raw.get("account_quota_paused")) or (status_str not in ("ok", ""))

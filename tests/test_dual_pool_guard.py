@@ -40,12 +40,20 @@ class FakeClock:
 
 class DualPoolGuardTests(unittest.TestCase):
     def setUp(self) -> None:
+        from agy_follow_lib import dual_pool_guard as dpg
+
         self._tmp = tempfile.TemporaryDirectory(prefix="pool44-test-")
         self.state_root = Path(self._tmp.name)
         self.clock = FakeClock()
         self.guard = DualPoolGuard(state_root=self.state_root, clock=self.clock)
+        # Isolate from the live codex-orca-autoswitch hint file on the host.
+        self._old_hint_path = dpg.DEFAULT_ORCA_AUTOSWITCH_STATE
+        dpg.DEFAULT_ORCA_AUTOSWITCH_STATE = self.state_root / "no-such-autoswitch-state.json"
 
     def tearDown(self) -> None:
+        from agy_follow_lib import dual_pool_guard as dpg
+
+        dpg.DEFAULT_ORCA_AUTOSWITCH_STATE = self._old_hint_path
         self._tmp.cleanup()
 
     def _seed_fresh(self, pool: str, rem: float = 50.0, alias: str = "acct-aaaa1111") -> None:
@@ -518,6 +526,35 @@ class DualPoolGuardTests(unittest.TestCase):
         self.assertEqual(aq["remaining_pct"], 28.5)
         self.assertFalse(aq["external_paused"])
         self.assertEqual(aq["observed_active_astra_windows"], 3)
+
+    def test_astra_quota_after_orca_account_switch_reads_unknown(self) -> None:
+        from agy_follow_lib import dual_pool_guard as dpg
+
+        astra_file = self.state_root / "astra-switch-state.json"
+        astra_file.write_text(json.dumps({
+            "account_status": "ok",
+            "account_short": "aaaa1111",
+            "account_5h_remaining_pct": 3.0,
+            "account_5h_snapshot_ts": self.clock(),
+            "account_5h_resets_at": self.clock() + 3600,
+            "account_5h_is_stale": False,
+            "account_quota_paused": True,
+            "account_quota_pause_reason": "quota_low",
+        }))
+        hint_file = self.state_root / "autoswitch-state.json"
+        hint_file.write_text(json.dumps({
+            "last_switch_ts": self.clock() + 30.0,
+            "last_switch_to": {"id": "id-new", "short": "bbbb2222", "score": 82.0},
+        }))
+        old_hint = dpg.DEFAULT_ORCA_AUTOSWITCH_STATE
+        try:
+            dpg.DEFAULT_ORCA_AUTOSWITCH_STATE = hint_file
+            aq = read_live_astra_quota(astra_file)
+            self.assertEqual(aq["source"], "orca_account_switch_pending")
+            self.assertIsNone(aq["remaining_pct"])
+            self.assertFalse(aq["external_paused"])
+        finally:
+            dpg.DEFAULT_ORCA_AUTOSWITCH_STATE = old_hint
 
 
     def _seed_live_clock_pools(self, state_root: Path, rem_pct: float = 50.0) -> None:
