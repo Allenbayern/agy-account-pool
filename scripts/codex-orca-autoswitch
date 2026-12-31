@@ -1,0 +1,380 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Orca Codex 账号自动切号（astra 池）。
+
+- 零模型消耗、零凭据输出：只读解析 ``~/.codex/sessions`` 里 ``token_count.rate_limits``
+  元数据（与 codex-usage-monitor 同源），不读 auth.json、不调用任何模型接口。
+- 当 Orca 当前 codex 账号的剩余额度（5h / 7d 取小）低于 ``--out-pct`` 时，
+  调用 ``orca account select --agent codex --account <id>`` 切到池里最健康的账号
+  （要求其剩余额度 >= ``--in-pct``），并记录冷却与每日上限。
+- 只影响「之后新启动的 agent」，不会中断正在跑的会话。
+
+用法::
+
+    codex-orca-autoswitch --status      # 只读打印各账号剩余额度与当前账号
+    codex-orca-autoswitch --dry-run     # 只算决策，不真的切号
+    codex-orca-autoswitch               # 执行一次（systemd timer 调用）
+"""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import os
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+DEFAULT_STATE_DIR = Path(os.path.expanduser("~/.local/state/codex-orca-autoswitch"))
+DEFAULT_SESSIONS_DIR = Path(os.path.expanduser("~/.codex/sessions"))
+DEFAULT_ORCA_CLI = Path(os.path.expanduser("~/.config/orca/cli/bin/orca"))
+
+DEFAULT_OUT_PCT = 10.0      # 当前账号剩余 <= 10% 时切走
+DEFAULT_IN_PCT = 25.0       # 候选账号剩余 >= 25% 才切进去
+DEFAULT_COOLDOWN_SEC = 1200  # 两次自动切号最短间隔（20 分钟）
+DEFAULT_MAX_PER_DAY = 6
+DEFAULT_SCAN_DAYS = 21
+
+# 只读：这些键名说明 rollout 行里可能带 rate_limits / 账号元数据
+_ACCT_MARK = "creator_account_id"
+_RL_MARK = '"rate_limits"'
+
+
+def _now() -> float:
+    return time.time()
+
+
+def _log(msg: str, *, quiet: bool = False) -> None:
+    if not quiet:
+        ts = datetime.now().strftime("%Y-%m-%dT%H:%M:%S%z")
+        print(f"{ts} {msg}")
+
+
+# --------------------------------------------------------------------------- #
+# 数据采集
+# --------------------------------------------------------------------------- #
+def load_orca_accounts(orca_cli: Path, *, runner=subprocess.run) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+    """Return (accounts, active_account_id) from `orca account list --agent codex --json`."""
+    proc = runner(
+        [str(orca_cli), "account", "list", "--agent", "codex", "--json"],
+        capture_output=True, text=True, timeout=30,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"orca account list failed rc={proc.returncode}: {(proc.stderr or '')[:200]}")
+    payload = json.loads(proc.stdout or "{}")
+    res = payload.get("result") if isinstance(payload, dict) else None
+    if not isinstance(res, dict):
+        res = payload if isinstance(payload, dict) else {}
+    accounts = [a for a in (res.get("accounts") or []) if isinstance(a, dict)]
+    active_id = res.get("activeAccountId") or None
+    return accounts, active_id
+
+
+def select_orca_account(orca_cli: Path, account_id: str, *, runner=subprocess.run) -> Tuple[bool, str]:
+    proc = runner(
+        [str(orca_cli), "account", "select", "--agent", "codex", "--account", account_id, "--json"],
+        capture_output=True, text=True, timeout=30,
+    )
+    ok = proc.returncode == 0
+    out = (proc.stdout or "").strip()
+    err = (proc.stderr or "").strip()
+    if ok:
+        try:
+            payload = json.loads(out)
+            ok = bool(payload.get("ok", True))
+            if not ok:
+                err = str(payload.get("error") or payload)[:300]
+        except json.JSONDecodeError:
+            pass
+    return ok, (out[:300] if ok else (err or out)[:300])
+
+
+def scan_rollout_rate_limits(
+    sessions_dir: Path,
+    now: float,
+    *,
+    scan_days: int = DEFAULT_SCAN_DAYS,
+) -> Dict[str, Dict[str, Any]]:
+    """Latest rate_limits snapshot per account short id (providerAccountId[:8])."""
+    cutoff = now - scan_days * 86400
+    best: Dict[str, Dict[str, Any]] = {}
+    pattern = str(sessions_dir / "**" / "*.jsonl")
+    for path in glob.glob(pattern, recursive=True):
+        try:
+            if os.path.getmtime(path) < cutoff:
+                continue
+        except OSError:
+            continue
+        acct: Optional[str] = None
+        try:
+            with open(path, "r", errors="ignore") as fh:
+                for line in fh:
+                    if _ACCT_MARK in line:
+                        try:
+                            obj = json.loads(line)
+                            cid = (obj.get("payload") or {}).get(_ACCT_MARK)
+                            if isinstance(cid, str) and cid:
+                                acct = cid[:8]
+                        except (ValueError, AttributeError):
+                            pass
+                    if acct and _RL_MARK in line:
+                        try:
+                            obj = json.loads(line)
+                            rl = (obj.get("payload") or {}).get("rate_limits")
+                        except (ValueError, AttributeError):
+                            continue
+                        if not isinstance(rl, dict):
+                            continue
+                        if not isinstance(rl.get("primary"), dict) and not isinstance(rl.get("secondary"), dict):
+                            continue
+                        ts = str(obj.get("timestamp") or "")
+                        prev = best.get(acct)
+                        if prev is None or ts > str(prev.get("ts") or ""):
+                            best[acct] = {
+                                "ts": ts,
+                                "limit_id": rl.get("limit_id") or "codex",
+                                "primary": rl.get("primary") or {},
+                                "secondary": rl.get("secondary") or {},
+                            }
+        except OSError:
+            continue
+    return best
+
+
+def window_remaining_pct(window: Optional[Dict[str, Any]], now: float) -> Optional[float]:
+    """Remaining % of a rate-limit window; a window whose reset time passed counts as 100%."""
+    if not isinstance(window, dict) or window.get("used_percent") is None:
+        return None
+    resets_at = window.get("resets_at")
+    if isinstance(resets_at, (int, float)) and resets_at and float(resets_at) <= now:
+        return 100.0
+    try:
+        used = float(window.get("used_percent"))
+    except (TypeError, ValueError):
+        return None
+    return max(0.0, min(100.0, 100.0 - used))
+
+
+def account_score(snapshot: Optional[Dict[str, Any]], now: float) -> Optional[float]:
+    """min(5h remaining, 7d remaining) for an account snapshot; None when unknown."""
+    if not isinstance(snapshot, dict):
+        return None
+    p = window_remaining_pct(snapshot.get("primary"), now)
+    s = window_remaining_pct(snapshot.get("secondary"), now)
+    vals = [v for v in (p, s) if v is not None]
+    return min(vals) if vals else None
+
+
+# --------------------------------------------------------------------------- #
+# 决策
+# --------------------------------------------------------------------------- #
+def build_table(
+    accounts: List[Dict[str, Any]],
+    active_id: Optional[str],
+    snapshots: Dict[str, Dict[str, Any]],
+    now: float,
+) -> List[Dict[str, Any]]:
+    rows: List[Dict[str, Any]] = []
+    for acct in accounts:
+        pid = str(acct.get("providerAccountId") or "")
+        short = pid[:8]
+        snap = snapshots.get(short)
+        rows.append({
+            "id": acct.get("id"),
+            "email": acct.get("email"),
+            "short": short,
+            "active": acct.get("id") == active_id,
+            "score": account_score(snap, now),
+            "remaining_5h": window_remaining_pct((snap or {}).get("primary"), now),
+            "remaining_7d": window_remaining_pct((snap or {}).get("secondary"), now),
+            "observed_at": (snap or {}).get("ts"),
+        })
+    return rows
+
+
+def decide(
+    rows: List[Dict[str, Any]],
+    *,
+    now: float,
+    out_pct: float = DEFAULT_OUT_PCT,
+    in_pct: float = DEFAULT_IN_PCT,
+    cooldown_sec: float = DEFAULT_COOLDOWN_SEC,
+    max_per_day: int = DEFAULT_MAX_PER_DAY,
+    state: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Pure decision function -> {"action": "none"|"switch", ...}."""
+    state = state or {}
+    active = next((r for r in rows if r.get("active")), None)
+    if active is None:
+        return {"action": "none", "reason": "active_account_unknown"}
+    active_score = active.get("score")
+    if active_score is None:
+        return {"action": "none", "reason": "active_quota_unknown", "active": active.get("email")}
+    if active_score > out_pct:
+        return {
+            "action": "none",
+            "reason": "active_healthy",
+            "active": active.get("email"),
+            "active_score": round(float(active_score), 2),
+        }
+
+    last_ts = float(state.get("last_switch_ts") or 0.0)
+    if last_ts and (now - last_ts) < cooldown_sec:
+        return {
+            "action": "none",
+            "reason": "cooldown",
+            "cooldown_left_s": int(cooldown_sec - (now - last_ts)),
+            "active": active.get("email"),
+            "active_score": round(float(active_score), 2),
+        }
+
+    day = datetime.fromtimestamp(now, tz=timezone.utc).strftime("%Y-%m-%d")
+    if state.get("switch_day") == day and int(state.get("switch_count_today") or 0) >= max_per_day:
+        return {"action": "none", "reason": "max_per_day_reached"}
+
+    candidates = [
+        r for r in rows
+        if not r.get("active") and r.get("id") and r.get("score") is not None and float(r["score"]) >= in_pct
+    ]
+    if not candidates:
+        return {
+            "action": "none",
+            "reason": "no_healthy_candidate",
+            "active": active.get("email"),
+            "active_score": round(float(active_score), 2),
+        }
+    candidates.sort(key=lambda r: (-float(r["score"]), str(r.get("email") or "")))
+    best = candidates[0]
+    return {
+        "action": "switch",
+        "reason": "active_low",
+        "from": {"id": active.get("id"), "email": active.get("email"), "score": round(float(active_score), 2)},
+        "to": {"id": best.get("id"), "email": best.get("email"), "score": round(float(best.get("score")), 2)},
+    }
+
+
+# --------------------------------------------------------------------------- #
+# 状态 / 主流程
+# --------------------------------------------------------------------------- #
+def _load_state(path: Path) -> Dict[str, Any]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return {}
+
+
+def _save_state(path: Path, state: Dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def _append_log(path: Path, entry: Dict[str, Any]) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False, sort_keys=True) + "\n")
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def run_once(args, *, runner=subprocess.run, now: Optional[float] = None) -> Dict[str, Any]:
+    now_ts = float(now if now is not None else _now())
+    state_path = Path(args.state_dir) / "state.json"
+    state = _load_state(state_path)
+    accounts, active_id = load_orca_accounts(Path(args.orca_cli), runner=runner)
+    snapshots = scan_rollout_rate_limits(Path(args.sessions_dir), now_ts, scan_days=args.scan_days)
+    rows = build_table(accounts, active_id, snapshots, now_ts)
+    decision = decide(
+        rows, now=now_ts, out_pct=args.out_pct, in_pct=args.in_pct,
+        cooldown_sec=args.cooldown, max_per_day=args.max_per_day, state=state,
+    )
+    result: Dict[str, Any] = {"ts": now_ts, "decision": decision, "accounts": rows}
+
+    if decision.get("action") == "switch" and not args.dry_run:
+        target = decision["to"]["id"]
+        ok, detail = select_orca_account(Path(args.orca_cli), str(target), runner=runner)
+        result["switched"] = bool(ok)
+        result["detail"] = detail
+        if ok:
+            day = datetime.fromtimestamp(now_ts, tz=timezone.utc).strftime("%Y-%m-%d")
+            count = int(state.get("switch_count_today") or 0) if state.get("switch_day") == day else 0
+            state.update({
+                "last_switch_ts": now_ts,
+                "last_switch_day": day,
+                "last_switch_from": decision["from"],
+                "last_switch_to": decision["to"],
+                "switch_day": day,
+                "switch_count_today": count + 1,
+            })
+        _save_state(state_path, state)
+        _append_log(Path(args.state_dir) / "switch-log.jsonl", result)
+    else:
+        state["last_eval_ts"] = now_ts
+        state["last_decision"] = decision.get("action")
+        state["last_reason"] = decision.get("reason")
+        _save_state(state_path, state)
+    return result
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Orca Codex account auto-switch (astra pool)")
+    p.add_argument("--orca-cli", default=os.environ.get("ORCA_CLI_BIN", str(DEFAULT_ORCA_CLI)))
+    p.add_argument("--sessions-dir", default=os.environ.get("CODEX_SESSIONS_DIR", str(DEFAULT_SESSIONS_DIR)))
+    p.add_argument("--state-dir", default=os.environ.get("CODEX_ORCA_AUTOSWITCH_STATE_DIR", str(DEFAULT_STATE_DIR)))
+    p.add_argument("--out-pct", type=float, default=DEFAULT_OUT_PCT, help="切走阈值：当前账号剩余 <= 该值")
+    p.add_argument("--in-pct", type=float, default=DEFAULT_IN_PCT, help="切入阈值：候选账号剩余 >= 该值")
+    p.add_argument("--cooldown", type=float, default=DEFAULT_COOLDOWN_SEC, help="两次切号最短间隔秒")
+    p.add_argument("--max-per-day", type=int, default=DEFAULT_MAX_PER_DAY)
+    p.add_argument("--scan-days", type=int, default=DEFAULT_SCAN_DAYS)
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--status", action="store_true", help="只读打印账号额度表")
+    p.add_argument("--json", action="store_true")
+    return p
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        if args.status:
+            now_ts = _now()
+            accounts, active_id = load_orca_accounts(Path(args.orca_cli))
+            snaps = scan_rollout_rate_limits(Path(args.sessions_dir), now_ts, scan_days=args.scan_days)
+            rows = build_table(accounts, active_id, snaps, now_ts)
+            if args.json:
+                print(json.dumps({"accounts": rows, "active": active_id}, ensure_ascii=False, indent=2))
+            else:
+                for r in sorted(rows, key=lambda x: -(x["score"] if x["score"] is not None else -1)):
+                    mark = "*" if r["active"] else " "
+                    sc = "?" if r["score"] is None else f"{r['score']:.0f}%"
+                    r5 = "-" if r["remaining_5h"] is None else f"{r['remaining_5h']:.0f}%"
+                    r7 = "-" if r["remaining_7d"] is None else f"{r['remaining_7d']:.0f}%"
+                    print(f"{mark} {r['email']:<30} score={sc:<5} 5h={r5:<5} 7d={r7:<5} obs={r['observed_at'] or '-'}")
+            return 0
+
+        result = run_once(args)
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        else:
+            d = result["decision"]
+            _log(f"decision={d.get('action')} reason={d.get('reason')}")
+            if result.get("switched"):
+                _log(f"switched -> {d['to']['email']} (score={d['to']['score']}%)")
+            elif d.get("action") == "switch":
+                _log(f"would switch -> {d['to']['email']}")
+        return 0
+    except Exception as exc:  # noqa: BLE001 - daemon-friendly: log and fail non-zero
+        _log(f"ERROR {type(exc).__name__}: {exc}")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
