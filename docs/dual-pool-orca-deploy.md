@@ -13,7 +13,7 @@
   - The block activates **only** when `ORCA_SHELL_PATH_PROBE=1` AND `POOL44_ORCA_WRAP_DIR` is set and exists; normal interactive/non-Orca shells resolve directly to `/home/allen/bin/codex` and `/home/allen/.local/bin/agy`.
   - Uses `case "$PATH:" in "$POOL44_ORCA_WRAP_DIR:"*)` so `POOL44_ORCA_WRAP_DIR` stays strictly at index 0 even after `~/.profile` / `~/.bashrc` prepend `$HOME/bin` and `$HOME/.local/bin`.
 - **Wrapper symlinks** (`~/.local/libexec/pool44-orca-bin/`):
-  - `codex` -> `/home/allen/Projects/agy-account-pool/scripts/orca-codex-launcher` (guards only stdio `app-server`, absolute target `/home/allen/bin/codex`, `--stale-quota-sec 600 --unknown-cap 1 --sync-interval 5 --wait-timeout 300`).
+  - `codex` -> `/home/allen/Projects/agy-account-pool/scripts/orca-codex-launcher` (guards only stdio `app-server`, absolute target `/home/allen/bin/codex`, `--stale-quota-sec 1800 --unknown-cap 1 --sync-interval 5 --wait-timeout 300`).
   - `agy` -> `/home/allen/Projects/agy-account-pool/scripts/orca-agy-launcher` (guards only `acp`, absolute target `/home/allen/.local/bin/agy`, `--stale-quota-sec 300 --unknown-cap 0 --sync-interval 5 --wait-timeout 300`).
   - Preserves existing shims (`agy-swap`, `dsh-agy-shim v2`, `agy-account-follow` JIT, `ruoyu-acp-compact`, `agy-acp-reload`), arguments, non-target model passthrough, and non-stdio invocations (`--listen`, `--listen=*`, subcommands like `generate-ts`, `--version`, `--help`, kill switch `POOL44_PROXY_DISABLE=1`).
 - **Concurrency & Tier Policy** (`manual_cap=4`, `6` OFF):

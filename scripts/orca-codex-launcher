@@ -116,7 +116,7 @@ if [ -n "$EVENT_LOG" ]; then
   exec "$PROXY_BIN" \
     --protocol codex \
     --state-dir "$STATE_DIR" \
-    --stale-quota-sec 600 \
+    --stale-quota-sec 1800 \
     --unknown-cap 1 \
     --sync-interval 5 \
     --wait-timeout 300 \
@@ -126,7 +126,7 @@ else
   exec "$PROXY_BIN" \
     --protocol codex \
     --state-dir "$STATE_DIR" \
-    --stale-quota-sec 600 \
+    --stale-quota-sec 1800 \
     --unknown-cap 1 \
     --sync-interval 5 \
     --wait-timeout 300 \
