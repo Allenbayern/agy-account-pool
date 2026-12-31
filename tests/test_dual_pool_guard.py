@@ -46,14 +46,17 @@ class DualPoolGuardTests(unittest.TestCase):
         self.state_root = Path(self._tmp.name)
         self.clock = FakeClock()
         self.guard = DualPoolGuard(state_root=self.state_root, clock=self.clock)
-        # Isolate from the live codex-orca-autoswitch hint file on the host.
+        # Isolate from the live codex-orca-autoswitch hint and provenance files on the host.
         self._old_hint_path = dpg.DEFAULT_ORCA_AUTOSWITCH_STATE
+        self._old_prov_path = dpg.DEFAULT_ORCA_AUTH_PROVENANCE
         dpg.DEFAULT_ORCA_AUTOSWITCH_STATE = self.state_root / "no-such-autoswitch-state.json"
+        dpg.DEFAULT_ORCA_AUTH_PROVENANCE = self.state_root / "no-such-auth-provenance.json"
 
     def tearDown(self) -> None:
         from agy_follow_lib import dual_pool_guard as dpg
 
         dpg.DEFAULT_ORCA_AUTOSWITCH_STATE = self._old_hint_path
+        dpg.DEFAULT_ORCA_AUTH_PROVENANCE = self._old_prov_path
         self._tmp.cleanup()
 
     def _seed_fresh(self, pool: str, rem: float = 50.0, alias: str = "acct-aaaa1111") -> None:
@@ -548,13 +551,247 @@ class DualPoolGuardTests(unittest.TestCase):
         }))
         old_hint = dpg.DEFAULT_ORCA_AUTOSWITCH_STATE
         try:
+            # Missing provenance file falls back gracefully to trusting the hint.
             dpg.DEFAULT_ORCA_AUTOSWITCH_STATE = hint_file
             aq = read_live_astra_quota(astra_file)
             self.assertEqual(aq["source"], "orca_account_switch_pending")
             self.assertIsNone(aq["remaining_pct"])
+            self.assertIsNone(aq["sampled_epoch"])
             self.assertFalse(aq["external_paused"])
+            self.assertEqual(aq["account_alias"], redact_alias("bbbb2222"))
+            self.assertTrue(aq["account_alias"].startswith("acct-"))
         finally:
             dpg.DEFAULT_ORCA_AUTOSWITCH_STATE = old_hint
+
+    def test_astra_quota_old_account_snapshot_after_switch_ts_still_pending(self) -> None:
+        from agy_follow_lib import dual_pool_guard as dpg
+
+        switch_ts = self.clock()
+        astra_file = self.state_root / "astra-late-old-state.json"
+        astra_file.write_text(json.dumps({
+            "account_status": "ok",
+            "account_short": "4a3d8bc8",
+            "account_5h_remaining_pct": 2.0,
+            "account_5h_snapshot_ts": switch_ts + 208.7,
+            "account_5h_resets_at": switch_ts + 3600,
+            "account_5h_is_stale": False,
+            "account_quota_paused": True,
+            "account_quota_pause_reason": "quota_low",
+            "current_active_astra_count": 1,
+        }))
+        hint_file = self.state_root / "autoswitch-late.json"
+        hint_file.write_text(json.dumps({
+            "last_active_id": "3a1f6e3d-8fbf-4997-aab8-ef0d3076567e",
+            "last_switch_ts": switch_ts,
+            "last_switch_to": {
+                "id": "3a1f6e3d-8fbf-4997-aab8-ef0d3076567e",
+                "short": "ed509e15",
+                "score": 82.0,
+            },
+        }))
+        prov_file = self.state_root / "prov-match.json"
+        prov_file.write_text(json.dumps({
+            "owner": "managed",
+            "accountId": "3a1f6e3d-8fbf-4997-aab8-ef0d3076567e",
+        }))
+        old_hint = dpg.DEFAULT_ORCA_AUTOSWITCH_STATE
+        old_prov = dpg.DEFAULT_ORCA_AUTH_PROVENANCE
+        try:
+            dpg.DEFAULT_ORCA_AUTOSWITCH_STATE = hint_file
+            dpg.DEFAULT_ORCA_AUTH_PROVENANCE = prov_file
+            aq = read_live_astra_quota(astra_file)
+            self.assertEqual(aq["source"], "orca_account_switch_pending")
+            self.assertIsNone(aq["remaining_pct"])
+            self.assertIsNone(aq["sampled_epoch"])
+            self.assertFalse(aq["external_paused"])
+            self.assertEqual(aq["account_alias"], redact_alias("ed509e15"))
+            self.assertEqual(aq["observed_active_astra_windows"], 1)
+
+            probe_guard = DualPoolGuard(
+                state_root=self.state_root / "probe-root",
+                policies={"astra": PoolPolicy(cold_start_unknown_cap=1)},
+                clock=self.clock,
+            )
+            upd = probe_guard.astra.update_quota(
+                remaining_pct=aq["remaining_pct"],
+                sampled_epoch=aq["sampled_epoch"],
+                account_alias=aq["account_alias"],
+                resets_at=aq["resets_at"],
+                source=aq["source"],
+                external_paused=aq["external_paused"],
+                external_pause_reason=aq["external_pause_reason"],
+            )
+            self.assertEqual(upd["effective_cap"], 1)
+        finally:
+            dpg.DEFAULT_ORCA_AUTOSWITCH_STATE = old_hint
+            dpg.DEFAULT_ORCA_AUTH_PROVENANCE = old_prov
+
+    def test_astra_quota_fresh_healthy_snapshot_trusted_despite_account_label_mismatch(self) -> None:
+        """Resumed sessions keep their original creator_account_id, so the monitor
+        label can lag the active account. A fresh, healthy snapshot must still be
+        trusted instead of deadlocking every codex turn on the probe cap."""
+        from agy_follow_lib import dual_pool_guard as dpg
+
+        switch_ts = self.clock()
+        astra_file = self.state_root / "astra-fresh-mismatch.json"
+        astra_file.write_text(json.dumps({
+            "account_status": "ok",
+            "account_short": "4a3d8bc8",
+            "account_5h_remaining_pct": 91.0,
+            "account_5h_snapshot_ts": switch_ts + 1700.0,
+            "account_5h_resets_at": switch_ts + 17000.0,
+            "account_5h_is_stale": False,
+            "account_quota_paused": False,
+            "current_active_astra_count": 1,
+        }))
+        hint_file = self.state_root / "autoswitch-fresh-mismatch.json"
+        hint_file.write_text(json.dumps({
+            "last_active_id": "3a1f6e3d-8fbf-4997-aab8-ef0d3076567e",
+            "last_switch_ts": switch_ts,
+            "last_switch_to": {
+                "id": "3a1f6e3d-8fbf-4997-aab8-ef0d3076567e",
+                "short": "ed509e15",
+                "score": 82.0,
+            },
+        }))
+        prov_file = self.state_root / "prov-fresh-mismatch.json"
+        prov_file.write_text(json.dumps({
+            "owner": "managed",
+            "accountId": "3a1f6e3d-8fbf-4997-aab8-ef0d3076567e",
+        }))
+        old_hint = dpg.DEFAULT_ORCA_AUTOSWITCH_STATE
+        old_prov = dpg.DEFAULT_ORCA_AUTH_PROVENANCE
+        try:
+            dpg.DEFAULT_ORCA_AUTOSWITCH_STATE = hint_file
+            dpg.DEFAULT_ORCA_AUTH_PROVENANCE = prov_file
+            aq = read_live_astra_quota(astra_file)
+            self.assertTrue(aq["ok"])
+            self.assertEqual(aq["source"], "codex-usage-monitor")
+            self.assertEqual(aq["remaining_pct"], 91.0)
+            self.assertFalse(aq["external_paused"])
+            self.assertEqual(aq["account_alias"], redact_alias("4a3d8bc8"))
+
+            self.clock.advance(1710.0)
+            guard = DualPoolGuard(
+                state_root=self.state_root / "fresh-mismatch-root",
+                policies={"astra": PoolPolicy(cold_start_unknown_cap=1)},
+                clock=self.clock,
+            )
+            upd = guard.astra.update_quota(
+                remaining_pct=aq["remaining_pct"],
+                sampled_epoch=aq["sampled_epoch"],
+                account_alias=aq["account_alias"],
+                resets_at=aq["resets_at"],
+                source=aq["source"],
+                external_paused=aq["external_paused"],
+                external_pause_reason=aq["external_pause_reason"],
+            )
+            self.assertEqual(upd["effective_cap"], 4)
+        finally:
+            dpg.DEFAULT_ORCA_AUTOSWITCH_STATE = old_hint
+            dpg.DEFAULT_ORCA_AUTH_PROVENANCE = old_prov
+
+    def test_astra_quota_new_account_snapshot_and_same_account_hard_pause(self) -> None:
+        from agy_follow_lib import dual_pool_guard as dpg
+
+        switch_ts = self.clock()
+        hint_file = self.state_root / "autoswitch-same.json"
+        hint_file.write_text(json.dumps({
+            "last_active_id": "id-new",
+            "last_switch_ts": switch_ts,
+            "last_switch_to": {"id": "id-new", "short": "ed509e15", "score": 82.0},
+        }))
+        prov_file = self.state_root / "prov-same.json"
+        prov_file.write_text(json.dumps({"owner": "managed", "accountId": "id-new"}))
+        astra_file = self.state_root / "astra-new.json"
+        astra_file.write_text(json.dumps({
+            "account_status": "ok",
+            "account_short": "ed509e15",
+            "account_5h_remaining_pct": 82.0,
+            "account_5h_snapshot_ts": switch_ts + 25.0,
+            "account_5h_is_stale": False,
+            "account_quota_paused": False,
+        }))
+        old_hint = dpg.DEFAULT_ORCA_AUTOSWITCH_STATE
+        old_prov = dpg.DEFAULT_ORCA_AUTH_PROVENANCE
+        try:
+            dpg.DEFAULT_ORCA_AUTOSWITCH_STATE = hint_file
+            dpg.DEFAULT_ORCA_AUTH_PROVENANCE = prov_file
+            aq = read_live_astra_quota(astra_file)
+            self.assertTrue(aq["ok"])
+            self.assertEqual(aq["source"], "codex-usage-monitor")
+            self.assertEqual(aq["remaining_pct"], 82.0)
+            self.assertFalse(aq["external_paused"])
+            self.assertEqual(aq["account_alias"], redact_alias("ed509e15"))
+
+            # Same active account hitting quota_low keeps hard-pause contract intact.
+            astra_file.write_text(json.dumps({
+                "account_status": "ok",
+                "account_short": "ed509e15",
+                "account_5h_remaining_pct": 3.0,
+                "account_5h_snapshot_ts": switch_ts + 60.0,
+                "account_5h_is_stale": False,
+                "account_quota_paused": True,
+                "account_quota_pause_reason": "quota_low",
+            }))
+            aq_paused = read_live_astra_quota(astra_file)
+            self.assertTrue(aq_paused["ok"])
+            self.assertEqual(aq_paused["source"], "codex-usage-monitor")
+            self.assertTrue(aq_paused["external_paused"])
+            self.assertEqual(aq_paused["external_pause_reason"], "quota_low")
+        finally:
+            dpg.DEFAULT_ORCA_AUTOSWITCH_STATE = old_hint
+            dpg.DEFAULT_ORCA_AUTH_PROVENANCE = old_prov
+
+    def test_astra_quota_ignores_stale_hint_on_provenance_or_active_id_mismatch(self) -> None:
+        from agy_follow_lib import dual_pool_guard as dpg
+
+        switch_ts = self.clock()
+        astra_file = self.state_root / "astra-prov-mismatch.json"
+        astra_file.write_text(json.dumps({
+            "account_status": "ok",
+            "account_short": "4a3d8bc8",
+            "account_5h_remaining_pct": 64.0,
+            "account_5h_snapshot_ts": switch_ts + 10.0,
+            "account_5h_is_stale": False,
+            "account_quota_paused": False,
+        }))
+        hint_file = self.state_root / "autoswitch-mismatch.json"
+        hint_file.write_text(json.dumps({
+            "last_active_id": "id-stale-hint",
+            "last_switch_ts": switch_ts,
+            "last_switch_to": {"id": "id-stale-hint", "short": "ed509e15", "score": 82.0},
+        }))
+        prov_file = self.state_root / "prov-mismatch.json"
+        prov_file.write_text(json.dumps({
+            "owner": "managed",
+            "accountId": "id-manual-switch-back",
+        }))
+        old_hint = dpg.DEFAULT_ORCA_AUTOSWITCH_STATE
+        old_prov = dpg.DEFAULT_ORCA_AUTH_PROVENANCE
+        try:
+            dpg.DEFAULT_ORCA_AUTOSWITCH_STATE = hint_file
+            dpg.DEFAULT_ORCA_AUTH_PROVENANCE = prov_file
+            aq = read_live_astra_quota(astra_file)
+            self.assertTrue(aq["ok"])
+            self.assertEqual(aq["source"], "codex-usage-monitor")
+            self.assertEqual(aq["remaining_pct"], 64.0)
+            self.assertEqual(aq["account_alias"], redact_alias("4a3d8bc8"))
+
+            # Autoswitch state with divergent last_active_id vs last_switch_to.id invalidates hint.
+            hint_file.write_text(json.dumps({
+                "last_active_id": "id-other-active",
+                "last_switch_ts": switch_ts,
+                "last_switch_to": {"id": "id-stale-hint", "short": "ed509e15", "score": 82.0},
+            }))
+            dpg.DEFAULT_ORCA_AUTH_PROVENANCE = self.state_root / "no-such-auth-provenance.json"
+            aq_div = read_live_astra_quota(astra_file)
+            self.assertTrue(aq_div["ok"])
+            self.assertEqual(aq_div["source"], "codex-usage-monitor")
+            self.assertEqual(aq_div["remaining_pct"], 64.0)
+        finally:
+            dpg.DEFAULT_ORCA_AUTOSWITCH_STATE = old_hint
+            dpg.DEFAULT_ORCA_AUTH_PROVENANCE = old_prov
 
 
     def _seed_live_clock_pools(self, state_root: Path, rem_pct: float = 50.0) -> None:

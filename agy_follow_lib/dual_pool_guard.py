@@ -46,6 +46,9 @@ DEFAULT_ASTRA_STATE = Path(
 DEFAULT_ORCA_AUTOSWITCH_STATE = Path(
     os.path.expanduser("~/.local/state/codex-orca-autoswitch/state.json")
 )
+DEFAULT_ORCA_AUTH_PROVENANCE = Path(
+    os.path.expanduser("~/.config/orca/codex-runtime-home/shared-runtime-auth-provenance.json")
+)
 
 AUTHORIZED_SWITCH_MECHANISMS: Dict[str, Dict[str, Any]] = {
     "neon": {
@@ -1845,6 +1848,22 @@ def read_live_neon_quota(snapshot_path: Optional[Path] = None) -> Dict[str, Any]
     }
 
 
+def read_orca_auth_provenance(provenance_path: Optional[Path] = None) -> Dict[str, Any]:
+    """Read Orca shared runtime auth provenance (owner/accountId only; no secrets)."""
+    p = Path(provenance_path) if provenance_path is not None else DEFAULT_ORCA_AUTH_PROVENANCE
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    owner = str(raw.get("owner") or "").strip()
+    account_id = str(raw.get("accountId") or "").strip()
+    if not account_id:
+        return {}
+    return {"owner": owner, "account_id": account_id}
+
+
 def read_orca_autoswitch_hint(state_path: Optional[Path] = None) -> Dict[str, Any]:
     """Last Orca codex account switch made by codex-orca-autoswitch (redacted, optional)."""
     p = Path(state_path) if state_path is not None else DEFAULT_ORCA_AUTOSWITCH_STATE
@@ -1855,11 +1874,19 @@ def read_orca_autoswitch_hint(state_path: Optional[Path] = None) -> Dict[str, An
     if not isinstance(raw, dict):
         return {}
     to = raw.get("last_switch_to") if isinstance(raw.get("last_switch_to"), dict) else {}
-    short = str(to.get("short") or "")
+    short = str(to.get("short") or "").strip()
+    to_id = str(to.get("id") or "").strip()
+    last_active_id = str(raw.get("last_active_id") or "").strip()
     ts = raw.get("last_switch_ts")
     if not short or not _is_finite_num(ts):
         return {}
-    return {"short": short, "ts": float(ts)}
+    if last_active_id and to_id and last_active_id != to_id:
+        return {}
+    return {
+        "short": short,
+        "ts": float(ts),
+        "active_id": last_active_id or to_id,
+    }
 
 
 def read_live_astra_quota(state_path: Optional[Path] = None) -> Dict[str, Any]:
@@ -1875,33 +1902,6 @@ def read_live_astra_quota(state_path: Optional[Path] = None) -> Dict[str, Any]:
         return {"ok": False, "reason": "monitor_state_invalid", "source_path": str(p)}
     rem = _clamp_pct(raw.get("account_5h_remaining_pct"))
     sampled = float(raw["account_5h_snapshot_ts"]) if _is_finite_num(raw.get("account_5h_snapshot_ts")) else None
-    # After an Orca account switch, the monitor still reports the OLD account's
-    # quota until the first turn on the new account lands a fresh rate_limits
-    # snapshot. Treat that stale-account snapshot as unknown so the guard's
-    # probe allowance (codex launcher --unknown-cap 1) lets one turn through
-    # instead of deadlocking on the old account's quota_low pause.
-    hint = read_orca_autoswitch_hint()
-    monitor_short = redact_alias(raw.get("account_short") or "")
-    if (
-        hint
-        and monitor_short
-        and monitor_short != hint["short"]
-        and (sampled is None or sampled < hint["ts"])
-    ):
-        return {
-            "ok": False,
-            "pool": "astra",
-            "account_alias": hint["short"],
-            "remaining_pct": None,
-            "sampled_epoch": None,
-            "resets_at": None,
-            "source": "orca_account_switch_pending",
-            "is_stale": True,
-            "external_paused": False,
-            "external_pause_reason": "",
-            "observed_active_astra_windows": int(raw.get("current_active_astra_count") or 0),
-            "source_path": str(p),
-        }
     is_stale = bool(raw.get("account_5h_is_stale"))
     status_str = str(raw.get("account_status") or "")
     hard_paused = bool(raw.get("account_quota_paused")) or (status_str not in ("ok", ""))
@@ -1914,6 +1914,53 @@ def read_live_astra_quota(state_path: Optional[Path] = None) -> Dict[str, Any]:
         and (resets_at is None or now_ts < float(resets_at))
     )
     paused = hard_paused or stale_exhausted
+    # After an Orca account switch the monitor's newest snapshot can still
+    # describe the previous account (e.g. a long-running session that keeps
+    # emitting rollout logs) until a turn on the new account lands its own
+    # rate_limits snapshot. Compare both sides in the same redacted alias space
+    # and cross-check Orca auth provenance when present, but only treat a
+    # mismatched snapshot as unknown when it is unusable for gating:
+    #   - no snapshot / snapshot predates the switch, or
+    #   - the snapshot would block (paused, missing or <=5% remaining).
+    # A fresh, healthy snapshot is always trusted: resumed sessions keep the
+    # creator_account_id written when they were created, so the monitor's
+    # account label can lag behind the account that actually produced the
+    # snapshot; discarding it deadlocked every codex turn on the probe cap.
+    hint = read_orca_autoswitch_hint()
+    raw_monitor_short = str(raw.get("account_short") or "").strip()
+    provenance = read_orca_auth_provenance()
+    hint_matches_active = True
+    if hint and provenance:
+        hint_active_id = str(hint.get("active_id") or "").strip()
+        if hint_active_id and provenance.get("account_id") != hint_active_id:
+            hint_matches_active = False
+    account_mismatch = bool(
+        hint
+        and hint_matches_active
+        and raw_monitor_short
+        and redact_alias(raw_monitor_short) != redact_alias(hint["short"])
+    )
+    if account_mismatch and (
+        sampled is None
+        or sampled < hint["ts"]
+        or paused
+        or rem is None
+        or rem <= 5.0
+    ):
+        return {
+            "ok": False,
+            "pool": "astra",
+            "account_alias": redact_alias(hint["short"]),
+            "remaining_pct": None,
+            "sampled_epoch": None,
+            "resets_at": None,
+            "source": "orca_account_switch_pending",
+            "is_stale": True,
+            "external_paused": False,
+            "external_pause_reason": "",
+            "observed_active_astra_windows": int(raw.get("current_active_astra_count") or 0),
+            "source_path": str(p),
+        }
     pause_reason = str(raw.get("account_quota_pause_reason") or "")
     if not pause_reason and stale_exhausted:
         pause_reason = "monitor_stale_exhausted"
