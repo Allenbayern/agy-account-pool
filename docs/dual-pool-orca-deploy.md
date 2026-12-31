@@ -62,3 +62,20 @@
 ```sh
 /home/allen/.local/state/pool44-1231/deploy/rollback.sh
 ```
+
+## Ops Triage (read-only)
+
+```sh
+/home/allen/Projects/agy-account-pool/scripts/pool-triage            # facts + DeepSeek V4.1 Flash 归因
+/home/allen/Projects/agy-account-pool/scripts/pool-triage --no-ai    # 只看事实
+```
+
+- 汇总 `pool-guard` 状态（按 launcher 同阈值：astra 1800s / neon 300s）、最近事件流、codex monitor / neon 快照、autoswitch 状态。
+- 默认把事实喂 `dsh-ask`（DeepSeek V4.1 Flash，只读）出一段 ≤12 行归因；邮件等 PII 先脱敏。
+- 只读：不写 guard 状态、不切号、不读凭据。
+
+## Stale-pause fix (2026-12-31)
+
+- `codex-usage-monitor` 在快照 >600s 未更新时会把 `account_quota_paused` 置 True（reason=`quota_stale`）。
+- guard 不再把它当真实额度暂停（否则空闲 10 分钟就 cap=0，而快照只有跑一轮 turn 才会刷新 → 死锁）；
+  改由 guard 自己判新鲜度：astra 1800s 内仍按额度分档，超过则回落到探针 cap（`--unknown-cap 1`）。

@@ -691,6 +691,45 @@ class DualPoolGuardTests(unittest.TestCase):
             dpg.DEFAULT_ORCA_AUTOSWITCH_STATE = old_hint
             dpg.DEFAULT_ORCA_AUTH_PROVENANCE = old_prov
 
+    def test_astra_quota_monitor_stale_pause_is_not_hard_pause(self) -> None:
+        """Monitor marks account_quota_paused with reason=quota_stale after 600s idle.
+        That is not a real quota pause: the guard must fall back to its own
+        freshness check (probe cap) instead of zeroing the pool forever."""
+        from agy_follow_lib import dual_pool_guard as dpg
+
+        astra_file = self.state_root / "astra-monitor-stale.json"
+        astra_file.write_text(json.dumps({
+            "account_status": "stale",
+            "account_short": "4a3d8bc8",
+            "account_5h_remaining_pct": 86.0,
+            "account_5h_snapshot_ts": self.clock() - 900.0,
+            "account_5h_is_stale": True,
+            "account_quota_paused": True,
+            "account_quota_pause_reason": "quota_stale",
+        }))
+        aq = read_live_astra_quota(astra_file)
+        self.assertEqual(aq["source"], "codex-usage-monitor")
+        self.assertEqual(aq["remaining_pct"], 86.0)
+        self.assertFalse(aq["external_paused"])
+        self.assertTrue(aq["is_stale"])
+
+        guard = DualPoolGuard(
+            state_root=self.state_root / "stale-pause-root",
+            policies={"astra": PoolPolicy(cold_start_unknown_cap=1, stale_quota_sec=1800.0)},
+            clock=self.clock,
+        )
+        upd = guard.astra.update_quota(
+            remaining_pct=aq["remaining_pct"],
+            sampled_epoch=aq["sampled_epoch"],
+            account_alias=aq["account_alias"],
+            resets_at=aq["resets_at"],
+            source=aq["source"],
+            external_paused=aq["external_paused"],
+            external_pause_reason=aq["external_pause_reason"],
+        )
+        # 900s old but within the 1800s stale window -> still trusted (cap 4).
+        self.assertEqual(upd["effective_cap"], 4)
+
     def test_astra_quota_new_account_snapshot_and_same_account_hard_pause(self) -> None:
         from agy_follow_lib import dual_pool_guard as dpg
 

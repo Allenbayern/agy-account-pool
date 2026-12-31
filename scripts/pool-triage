@@ -1,0 +1,313 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Read-only triage helper for the pool44 dual-pool (astra / neon) guard.
+
+Collects guard status, recent proxy events, live quota snapshots and the
+codex-orca-autoswitch state, prints a compact fact sheet, then (by default)
+asks DeepSeek V4.1 Flash (``dsh-ask``) for a short root-cause summary.
+
+Never mutates guard state, never switches accounts, never reads credentials.
+Emails are redacted before anything is sent to the model.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any, Dict, List
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+POOL_GUARD = REPO_ROOT / "scripts" / "pool-guard"
+DEFAULT_STATE_DIR = Path(
+    os.environ.get("POOL_GUARD_STATE_DIR")
+    or os.path.expanduser("~/.local/state/pool44-1231/state")
+)
+DEFAULT_EVENT_LOG = Path(
+    os.environ.get("POOL44_EVENT_LOG")
+    or os.path.expanduser("~/.local/state/pool44-1231/deploy/proxy-events.jsonl")
+)
+DEFAULT_MONITOR_STATE = Path(os.path.expanduser("~/.local/share/codex-usage-monitor/state.json"))
+DEFAULT_NEON_SNAPSHOT = Path(
+    os.path.expanduser("~/.local/state/agy-account-follow/active-quota-snapshot.json")
+)
+DEFAULT_AUTOSWITCH_STATE = Path(os.path.expanduser("~/.local/state/codex-orca-autoswitch/state.json"))
+
+_EMAIL_RE = re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
+
+AI_INSTRUCTION = (
+    "以下是本机 pool44 双池护栏（astra=codex / neon=agy）的只读巡检事实。"
+    "请用不超过 12 行中文给出：1) 两池当前 cap / 剩余额度 / 租约 / 队列；"
+    "2) 最近 wait_timeout 的归类（额度真低 / 快照 stale 或 missing / 名额占满排队 / 其他）；"
+    "3) 是否需要人工动作。只依据给出的事实，不要臆测，不要输出命令。"
+)
+
+
+def redact(text: str) -> str:
+    return _EMAIL_RE.sub("<email>", text)
+
+
+def _read_json(path: Path) -> Dict[str, Any]:
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def guard_status(state_dir: Path = DEFAULT_STATE_DIR) -> Dict[str, Any]:
+    """Evaluate both pools with the SAME thresholds the Orca launchers use.
+
+    ``pool-guard status`` falls back to the library defaults (300s stale), which
+    makes astra look ``quota_stale`` while the live proxy (1800s) is fine.
+    """
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
+    try:
+        from agy_follow_lib.dual_pool_guard import DualPoolGuard, PoolPolicy  # noqa: WPS433
+
+        guard = DualPoolGuard(
+            state_root=state_dir,
+            policies={
+                "astra": PoolPolicy(stale_quota_sec=1800.0, cold_start_unknown_cap=1),
+                "neon": PoolPolicy(stale_quota_sec=300.0, cold_start_unknown_cap=0),
+            },
+        )
+        return guard.status_all(readonly=True)
+    except Exception as exc:  # noqa: BLE001 - triage must never crash on import issues
+        return {"error": f"{type(exc).__name__}: {exc}"}
+
+
+def summarize_pools(status: Dict[str, Any]) -> List[Dict[str, Any]]:
+    pools = status.get("pools") if isinstance(status, dict) else None
+    out: List[Dict[str, Any]] = []
+    if not isinstance(pools, dict):
+        return out
+    for name, p in pools.items():
+        if not isinstance(p, dict):
+            continue
+        out.append({
+            "pool": name,
+            "cap": p.get("effective_cap"),
+            "remaining_pct": p.get("remaining_pct"),
+            "quota_fresh": p.get("quota_fresh"),
+            "leases": p.get("active_lease_count"),
+            "queue": p.get("queue_depth"),
+            "reasons": p.get("reasons") or [],
+            "switch_recommended": p.get("switch_recommended"),
+        })
+    return out
+
+
+def summarize_events(path: Path, minutes: float, now: float | None = None) -> Dict[str, Any]:
+    """Aggregate recent proxy events (structural JSONL, no payloads)."""
+    now_ts = float(now if now is not None else time.time())
+    cutoff = now_ts - max(0.0, float(minutes)) * 60.0
+    counts: Dict[str, int] = {}
+    denials: List[Dict[str, Any]] = []
+    grants: List[Dict[str, Any]] = []
+    try:
+        lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
+    except OSError:
+        return {"counts": {}, "denials": [], "grants": [], "window_min": minutes}
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        try:
+            ts = float(row.get("ts"))
+        except (TypeError, ValueError):
+            continue
+        if ts < cutoff:
+            continue
+        event = str(row.get("event") or "")
+        pool = str(row.get("pool") or "")
+        key = f"{event}:{pool}"
+        counts[key] = counts.get(key, 0) + 1
+        if event == "acquire_denied":
+            denials.append({
+                "ts": ts,
+                "pool": pool,
+                "status": row.get("status") or row.get("reason") or "",
+                "waited_ms": row.get("waited_ms"),
+            })
+        elif event == "lease_granted":
+            grants.append({"ts": ts, "pool": pool, "waited_ms": row.get("waited_ms")})
+    denials.sort(key=lambda r: r["ts"])
+    grants.sort(key=lambda r: r["ts"])
+    return {
+        "counts": dict(sorted(counts.items())),
+        "denials": denials[-10:],
+        "grants": grants[-10:],
+        "window_min": minutes,
+    }
+
+
+def summarize_monitor(path: Path = DEFAULT_MONITOR_STATE, now: float | None = None) -> Dict[str, Any]:
+    raw = _read_json(path)
+    if not raw:
+        return {}
+    now_ts = float(now if now is not None else time.time())
+    ts = raw.get("account_5h_snapshot_ts")
+    age = round(now_ts - float(ts), 1) if isinstance(ts, (int, float)) else None
+    return {
+        "account_alias": redact(str(raw.get("account_short") or "")),
+        "remaining_pct": raw.get("account_5h_remaining_pct"),
+        "paused": bool(raw.get("account_quota_paused")),
+        "pause_reason": str(raw.get("account_quota_pause_reason") or ""),
+        "snapshot_age_s": age,
+    }
+
+
+def summarize_neon(path: Path = DEFAULT_NEON_SNAPSHOT, now: float | None = None) -> Dict[str, Any]:
+    raw = _read_json(path)
+    if not raw:
+        return {}
+    now_ts = float(now if now is not None else time.time())
+    ts = raw.get("sampled_epoch")
+    return {
+        "account_alias": redact(str(raw.get("active_acct") or "")),
+        "effective_frac": raw.get("effective_frac"),
+        "snapshot_age_s": round(now_ts - float(ts), 1) if isinstance(ts, (int, float)) else None,
+    }
+
+
+def summarize_autoswitch(path: Path = DEFAULT_AUTOSWITCH_STATE, now: float | None = None) -> Dict[str, Any]:
+    raw = _read_json(path)
+    if not raw:
+        return {}
+    now_ts = float(now if now is not None else time.time())
+    ts = raw.get("last_switch_ts")
+    return {
+        "last_active_id": str(raw.get("last_active_id") or ""),
+        "last_decision": str(raw.get("last_decision") or ""),
+        "last_reason": str(raw.get("last_reason") or ""),
+        "last_eval_age_s": round(now_ts - float(raw["last_eval_ts"]), 1)
+        if isinstance(raw.get("last_eval_ts"), (int, float)) else None,
+        "switch_hint_age_s": round(now_ts - float(ts), 1) if isinstance(ts, (int, float)) else None,
+    }
+
+
+def build_facts(
+    *,
+    state_dir: Path = DEFAULT_STATE_DIR,
+    event_log: Path = DEFAULT_EVENT_LOG,
+    monitor_state: Path = DEFAULT_MONITOR_STATE,
+    neon_snapshot: Path = DEFAULT_NEON_SNAPSHOT,
+    autoswitch_state: Path = DEFAULT_AUTOSWITCH_STATE,
+    minutes: float = 30.0,
+    now: float | None = None,
+) -> Dict[str, Any]:
+    now_ts = float(now if now is not None else time.time())
+    return {
+        "generated_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now_ts)),
+        "pools": summarize_pools(guard_status(state_dir)),
+        "events": summarize_events(event_log, minutes, now_ts),
+        "astra_monitor": summarize_monitor(monitor_state, now_ts),
+        "neon_snapshot": summarize_neon(neon_snapshot, now_ts),
+        "autoswitch": summarize_autoswitch(autoswitch_state, now_ts),
+    }
+
+
+def render_facts(facts: Dict[str, Any]) -> str:
+    lines: List[str] = [f"# pool44 triage facts ({facts.get('generated_at')})"]
+    for p in facts.get("pools") or []:
+        lines.append(
+            f"- pool {p['pool']}: cap={p['cap']} remaining={p['remaining_pct']}% "
+            f"fresh={p['quota_fresh']} leases={p['leases']} queue={p['queue']} "
+            f"reasons={','.join(p['reasons']) or '-'}"
+        )
+    ev = facts.get("events") or {}
+    lines.append(f"- events last {ev.get('window_min')}min: {json.dumps(ev.get('counts') or {}, ensure_ascii=False)}")
+    for d in (ev.get("denials") or [])[-5:]:
+        lines.append(
+            f"  - denied {time.strftime('%H:%M:%S', time.localtime(d['ts']))} "
+            f"{d['pool']} status={d['status']} waited_ms={d.get('waited_ms')}"
+        )
+    m = facts.get("astra_monitor") or {}
+    if m:
+        lines.append(
+            f"- astra monitor: alias={m.get('account_alias')} remaining={m.get('remaining_pct')}% "
+            f"paused_raw={m.get('paused')} reason={m.get('pause_reason') or '-'} "
+            f"snapshot_age={m.get('snapshot_age_s')}s "
+            "(guard 自己判新鲜度；quota_stale 这种暂停不算真暂停)"
+        )
+    n = facts.get("neon_snapshot") or {}
+    if n:
+        lines.append(
+            f"- neon snapshot: alias={n.get('account_alias')} eff={n.get('effective_frac')} "
+            f"age={n.get('snapshot_age_s')}s"
+        )
+    a = facts.get("autoswitch") or {}
+    if a:
+        lines.append(
+            f"- autoswitch: decision={a.get('last_decision')} reason={a.get('last_reason')} "
+            f"eval_age={a.get('last_eval_age_s')}s switch_hint_age={a.get('switch_hint_age_s')}s"
+        )
+    return redact("\n".join(lines))
+
+
+def ask_flash(text: str, *, timeout: int = 120, dsh_ask: str | None = None) -> str:
+    exe = dsh_ask or shutil.which("dsh-ask") or os.path.expanduser("~/.local/bin/dsh-ask")
+    if not exe or not Path(exe).exists():
+        return "dsh-ask not found; skipped"
+    try:
+        proc = subprocess.run(
+            [exe, "-", AI_INSTRUCTION],
+            input=text, capture_output=True, text=True, timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return f"dsh-ask timeout after {timeout}s"
+    except OSError as exc:
+        return f"dsh-ask error: {exc}"
+    out = (proc.stdout or "").strip()
+    return out[-4000:] if out else (proc.stderr or "").strip()[-2000:]
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Read-only pool44 dual-pool guard triage")
+    p.add_argument("--state-dir", default=str(DEFAULT_STATE_DIR))
+    p.add_argument("--event-log", default=str(DEFAULT_EVENT_LOG))
+    p.add_argument("--monitor-state", default=str(DEFAULT_MONITOR_STATE))
+    p.add_argument("--neon-snapshot", default=str(DEFAULT_NEON_SNAPSHOT))
+    p.add_argument("--autoswitch-state", default=str(DEFAULT_AUTOSWITCH_STATE))
+    p.add_argument("--minutes", type=float, default=30.0, help="Event lookback window (minutes)")
+    p.add_argument("--no-ai", action="store_true", help="Print facts only; do not call dsh-ask")
+    p.add_argument("--json", action="store_true", help="Print facts as JSON")
+    p.add_argument("--timeout", type=int, default=120, help="dsh-ask timeout seconds")
+    return p
+
+
+def main(argv: List[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    facts = build_facts(
+        state_dir=Path(args.state_dir),
+        event_log=Path(args.event_log),
+        monitor_state=Path(args.monitor_state),
+        neon_snapshot=Path(args.neon_snapshot),
+        autoswitch_state=Path(args.autoswitch_state),
+        minutes=args.minutes,
+    )
+    if args.json:
+        sys.stdout.write(redact(json.dumps(facts, ensure_ascii=False, indent=2)) + "\n")
+        return 0
+    text = render_facts(facts)
+    sys.stdout.write(text + "\n")
+    if not args.no_ai:
+        answer = ask_flash(text, timeout=args.timeout)
+        sys.stdout.write("\n## AI 归因（dsh-ask flash，只读参考）\n" + redact(answer) + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

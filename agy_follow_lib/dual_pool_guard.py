@@ -1904,7 +1904,17 @@ def read_live_astra_quota(state_path: Optional[Path] = None) -> Dict[str, Any]:
     sampled = float(raw["account_5h_snapshot_ts"]) if _is_finite_num(raw.get("account_5h_snapshot_ts")) else None
     is_stale = bool(raw.get("account_5h_is_stale"))
     status_str = str(raw.get("account_status") or "")
-    hard_paused = bool(raw.get("account_quota_paused")) or (status_str not in ("ok", ""))
+    raw_pause_reason = str(raw.get("account_quota_pause_reason") or "")
+    # A staleness-only pause (monitor's own 600s snapshot age limit) is NOT a
+    # real quota pause: the guard evaluates freshness itself and turns a stale
+    # snapshot into the probe cap. Treating it as external_paused zeroed the
+    # pool after 10 idle minutes, and the snapshot can only refresh after a
+    # turn runs -> deadlock.
+    stale_pause = raw_pause_reason == "quota_stale" or status_str == "stale"
+    hard_paused = (
+        (bool(raw.get("account_quota_paused")) and not stale_pause)
+        or (status_str not in ("ok", "") and not stale_pause)
+    )
     resets_at = int(raw["account_5h_resets_at"]) if _is_finite_num(raw.get("account_5h_resets_at")) else None
     now_ts = time.time()
     stale_exhausted = (
@@ -1961,7 +1971,7 @@ def read_live_astra_quota(state_path: Optional[Path] = None) -> Dict[str, Any]:
             "observed_active_astra_windows": int(raw.get("current_active_astra_count") or 0),
             "source_path": str(p),
         }
-    pause_reason = str(raw.get("account_quota_pause_reason") or "")
+    pause_reason = raw_pause_reason
     if not pause_reason and stale_exhausted:
         pause_reason = "monitor_stale_exhausted"
     elif not pause_reason and is_stale:
