@@ -230,5 +230,75 @@ class CodexOrcaAutoswitchTests(unittest.TestCase):
             self.assertEqual(res["decision"]["to"]["id"], "id-healthy")
 
 
+    def test_run_once_switch_updates_last_active_id_and_emits_valid_hint(self) -> None:
+        """B1: after a successful auto-switch the state must agree with itself
+        (last_active_id == last_switch_to.id) so the guard hint stays valid."""
+        now = 1_700_000_000.0
+
+        def runner(cmd, **kwargs):
+            if "list" in cmd:
+                return _FakeProc(0, json.dumps({"ok": True, "result": {
+                    "accounts": [
+                        {"id": "id-active", "email": "active@x", "providerAccountId": "aaaa1111-0000"},
+                        {"id": "id-other", "email": "other@x", "providerAccountId": "bbbb2222-0000"},
+                    ],
+                    "activeAccountId": "id-active",
+                }}))
+            return _FakeProc(0, json.dumps({"ok": True}))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sess = root / "sessions"
+            sess.mkdir()
+            (sess / "rollout-1.jsonl").write_text("\n".join(json.dumps(x) for x in [
+                {"timestamp": "2026-12-31T01:00:00Z", "type": "session_meta",
+                 "payload": {"id": "s1", "creator_account_id": "aaaa1111-0000-0000-0000-000000000000"}},
+                {"timestamp": "2026-12-31T01:00:01Z", "type": "event_msg",
+                 "payload": {"type": "token_count", "rate_limits": {
+                     "limit_id": "codex",
+                     "primary": {"used_percent": 97.0, "resets_at": int(now + 3600)},
+                     "secondary": {"used_percent": 45.0, "resets_at": int(now + 86400)}}}},
+                {"timestamp": "2026-12-31T01:00:00Z", "type": "session_meta",
+                 "payload": {"id": "s2", "creator_account_id": "bbbb2222-0000-0000-0000-000000000000"}},
+                {"timestamp": "2026-12-31T01:00:01Z", "type": "event_msg",
+                 "payload": {"type": "token_count", "rate_limits": {
+                     "limit_id": "codex",
+                     "primary": {"used_percent": 10.0, "resets_at": int(now + 3600)},
+                     "secondary": {"used_percent": 20.0, "resets_at": int(now + 86400)}}}},
+            ]) + "\n", encoding="utf-8")
+            state_dir = root / "state"
+            args = mod.build_parser().parse_args([
+                "--orca-cli", "/bin/true", "--sessions-dir", str(sess), "--state-dir", str(state_dir),
+            ])
+            res = mod.run_once(args, runner=runner, now=now)
+            self.assertTrue(res["switched"])
+            state = json.loads((state_dir / "state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state["last_active_id"], "id-other")
+            self.assertEqual(state["last_switch_to"]["id"], "id-other")
+            # Hint consumer (guard) must accept it: last_active_id == last_switch_to.id.
+            self.assertEqual(state["last_active_id"], state["last_switch_to"]["id"])
+
+    def test_adopt_donor_restricted_to_previous_account(self) -> None:
+        """B5: only the account we switched away from may donate its snapshot."""
+        now = 1_700_000_000.0
+        snaps = {
+            "aaaa1111": {"ts": "2023-11-14T20:00:00Z"},
+            "bbbb2222": {"ts": "2023-11-14T22:00:00Z"},
+            "cccc3333": {"ts": "2023-11-14T22:10:00Z"},
+        }
+        switch_ts = now - 3600.0
+        # Unrestricted: freshest donor wins (cccc3333).
+        self.assertEqual(
+            mod.adopt_post_switch_snapshot(snaps, "aaaa1111", switch_ts, now=now), "cccc3333"
+        )
+        # Restricted to the previous account: only bbbb2222 qualifies.
+        self.assertEqual(
+            mod.adopt_post_switch_snapshot(
+                snaps, "aaaa1111", switch_ts, now=now, allowed_donors={"bbbb2222"}
+            ),
+            "bbbb2222",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

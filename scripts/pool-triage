@@ -72,14 +72,17 @@ def guard_status(state_dir: Path = DEFAULT_STATE_DIR) -> Dict[str, Any]:
     try:
         from agy_follow_lib.dual_pool_guard import DualPoolGuard, PoolPolicy  # noqa: WPS433
 
+        if not Path(state_dir).is_dir():
+            return {"error": f"state_dir_missing: {state_dir}"}
         guard = DualPoolGuard(
             state_root=state_dir,
             policies={
                 "astra": PoolPolicy(stale_quota_sec=1800.0, cold_start_unknown_cap=1),
                 "neon": PoolPolicy(stale_quota_sec=300.0, cold_start_unknown_cap=0),
             },
+            create=False,  # strictly read-only: no mkdir/chmod/lock-file/audit writes
         )
-        return guard.status_all(readonly=True)
+        return guard.live_status_readonly()
     except Exception as exc:  # noqa: BLE001 - triage must never crash on import issues
         return {"error": f"{type(exc).__name__}: {exc}"}
 

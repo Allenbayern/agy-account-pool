@@ -162,6 +162,7 @@ class PoolPolicy:
     cold_start_switch_p95_s: float = 15.0
     cold_start_drain_s: float = 15.0
     cold_start_unknown_cap: int = 0  # fail-closed when no valid quota exists yet
+    max_sample_age_for_lead_sec: float = 300.0  # cap snapshot age used in lead line
     default_lease_ttl_sec: float = 120.0
     min_lease_ttl_sec: float = 10.0
     max_lease_ttl_sec: float = 1800.0
@@ -301,6 +302,7 @@ class PoolGuard:
         state_root: Optional[Path] = None,
         policy: Optional[PoolPolicy] = None,
         clock: Optional[Callable[[], float]] = None,
+        create: bool = True,
     ) -> None:
         if pool_name not in POOLS:
             raise ValueError(f"unsupported pool: {pool_name!r} (expected one of {POOLS})")
@@ -313,22 +315,34 @@ class PoolGuard:
         self.audit_path = self.pool_dir / "audit.jsonl"
         self.policy = policy or PoolPolicy()
         self._clock = clock or time.time
-        self.pool_dir.mkdir(parents=True, exist_ok=True)
-        try:
-            os.chmod(self.state_root, 0o700)
-        except OSError:
-            pass
-        try:
-            os.chmod(self.pool_dir, 0o700)
-        except OSError:
-            pass
+        # create=False is a strictly read-only mode: no mkdir, no chmod, no
+        # lock-file creation, no audit writes (used by read-only triage tools).
+        self._readonly_fs = not create
+        if create:
+            self.pool_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                os.chmod(self.state_root, 0o700)
+            except OSError:
+                pass
+            try:
+                os.chmod(self.pool_dir, 0o700)
+            except OSError:
+                pass
 
     def _now(self, override: Optional[float] = None) -> float:
         return float(self._clock() if override is None else override)
 
     @contextlib.contextmanager
     def _state_lock(self) -> Iterator[None]:
-        fd = os.open(str(self.state_lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        if self._readonly_fs:
+            try:
+                fd = os.open(str(self.state_lock_path), os.O_RDONLY)
+            except OSError:
+                # No lock file and we must not create one: proceed unlocked.
+                yield
+                return
+        else:
+            fd = os.open(str(self.state_lock_path), os.O_CREAT | os.O_RDWR, 0o600)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
             yield
@@ -350,6 +364,8 @@ class PoolGuard:
             raise
 
     def _audit(self, event: str, payload: Dict[str, Any], ts: float) -> None:
+        if self._readonly_fs:
+            return
         rec = {"ts": round(ts, 3), "pool": self.pool_name, "event": event}
         for k, v in payload.items():
             if isinstance(v, str):
@@ -507,11 +523,18 @@ class PoolGuard:
             if cold_burn
             else max(0.0, percentile_nearest_rank(burn_arr, 0.95) or 0.0)
         )
-        # Include current sample age if quota is fresh
+        # Include current sample age only while turns are actually in flight.
+        # When the pool is idle the snapshot cannot refresh (the monitor only
+        # writes on model responses), so letting the age grow unbounded would
+        # push the lead line up and zero the cap with no way to recover.
         q = state["quota"]
+        inflight = len(state["active_leases"])
         cur_delay = None
-        if _is_finite_num(q.get("sampled_epoch")):
-            cur_delay = max(0.0, now - float(q["sampled_epoch"]))
+        if inflight > 0 and _is_finite_num(q.get("sampled_epoch")):
+            cur_delay = min(
+                max(0.0, now - float(q["sampled_epoch"])),
+                self.policy.max_sample_age_for_lead_sec,
+            )
         delay_p95 = (
             max(self.policy.cold_start_sample_delay_s, cur_delay or 0.0)
             if cold_delay
@@ -527,7 +550,6 @@ class PoolGuard:
             if cold_drain
             else (percentile_nearest_rank(drain_arr, 0.95) or self.policy.cold_start_drain_s)
         )
-        inflight = len(state["active_leases"])
         inflight_est_pct = inflight * self.policy.est_pct_per_inflight
         dynamic_raw = burn_p95 * (delay_p95 + switch_p95 + drain_s) * self.policy.safety_factor + inflight_est_pct
         lead_pct = min(self.policy.max_lead_pct, max(self.policy.static_stop_pct, dynamic_raw))
@@ -1910,7 +1932,9 @@ def read_live_astra_quota(state_path: Optional[Path] = None) -> Dict[str, Any]:
     # snapshot into the probe cap. Treating it as external_paused zeroed the
     # pool after 10 idle minutes, and the snapshot can only refresh after a
     # turn runs -> deadlock.
-    stale_pause = raw_pause_reason == "quota_stale" or status_str == "stale"
+    stale_pause = raw_pause_reason == "quota_stale" or (
+        status_str == "stale" and raw_pause_reason in ("", "quota_stale")
+    )
     hard_paused = (
         (bool(raw.get("account_quota_paused")) and not stale_pause)
         or (status_str not in ("ok", "") and not stale_pause)
@@ -1960,7 +1984,9 @@ def read_live_astra_quota(state_path: Optional[Path] = None) -> Dict[str, Any]:
         return {
             "ok": False,
             "pool": "astra",
-            "account_alias": redact_alias(hint["short"]),
+            # Keep the alias stable with the snapshot's own account so the
+            # guard does not bump generation on every pending<->trusted toggle.
+            "account_alias": redact_alias(raw_monitor_short or hint["short"]),
             "remaining_pct": None,
             "sampled_epoch": None,
             "resets_at": None,
@@ -2002,11 +2028,12 @@ class DualPoolGuard:
         state_root: Optional[Path] = None,
         policies: Optional[Dict[str, PoolPolicy]] = None,
         clock: Optional[Callable[[], float]] = None,
+        create: bool = True,
     ) -> None:
         pol = policies or {}
         self.state_root = Path(state_root) if state_root is not None else DEFAULT_STATE_ROOT
-        self.astra = PoolGuard("astra", state_root=self.state_root, policy=pol.get("astra"), clock=clock)
-        self.neon = PoolGuard("neon", state_root=self.state_root, policy=pol.get("neon"), clock=clock)
+        self.astra = PoolGuard("astra", state_root=self.state_root, policy=pol.get("astra"), clock=clock, create=create)
+        self.neon = PoolGuard("neon", state_root=self.state_root, policy=pol.get("neon"), clock=clock, create=create)
 
     def pool(self, name: str) -> PoolGuard:
         if name == "astra":
@@ -2058,3 +2085,41 @@ class DualPoolGuard:
                 "neon": self.neon.status(readonly=readonly),
             },
         }
+
+    def live_status_readonly(self, *, now: Optional[float] = None) -> Dict[str, Any]:
+        """Read-only status evaluated with the LIVE quota snapshots overlaid in memory.
+
+        ``status_all`` reports the quota from the last proxy sync (which may be
+        minutes old when the pool is idle). This variant re-reads the monitor /
+        follow-daemon snapshots and evaluates the cap without writing anything.
+        """
+        pools: Dict[str, Any] = {}
+        for name, guard, reader in (
+            ("astra", self.astra, read_live_astra_quota),
+            ("neon", self.neon, read_live_neon_quota),
+        ):
+            try:
+                live = reader()
+            except Exception:  # noqa: BLE001 - triage must stay resilient
+                live = {}
+            ts = guard._now(now)
+            with guard._state_lock():
+                state, err = guard._load_state_locked(ts)
+                if isinstance(live, dict) and live:
+                    q = state["quota"]
+                    q["remaining_pct"] = live.get("remaining_pct")
+                    q["sampled_epoch"] = live.get("sampled_epoch")
+                    q["resets_at"] = live.get("resets_at")
+                    if live.get("account_alias"):
+                        q["account_alias"] = live.get("account_alias")
+                    q["external_paused"] = bool(live.get("external_paused"))
+                    q["external_pause_reason"] = live.get("external_pause_reason") or ""
+                    q["valid"] = bool(
+                        live.get("remaining_pct") is not None
+                        and live.get("sampled_epoch") is not None
+                    )
+                cap = guard._evaluate_cap_locked(state, ts, corrupted_reason=err, mutate_hysteresis=False)
+                cap["active_lease_count"] = len(state["active_leases"])
+                cap["queue_depth"] = len(state["wait_queue"])
+            pools[name] = cap
+        return {"pools": pools}

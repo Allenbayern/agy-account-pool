@@ -215,6 +215,7 @@ def adopt_post_switch_snapshot(
     *,
     now: float,
     max_age_sec: float = 3600.0,
+    allowed_donors: Optional[set] = None,
 ) -> Optional[str]:
     """Pick a post-switch snapshot to credit to the active account.
 
@@ -234,6 +235,8 @@ def adopt_post_switch_snapshot(
     best_epoch: Optional[float] = None
     for short, snap in snapshots.items():
         if short == active_short:
+            continue
+        if allowed_donors is not None and short not in allowed_donors:
             continue
         ep = _iso_epoch(str(snap.get("ts") or ""))
         if ep is None or ep <= last_switch_ts:
@@ -301,8 +304,10 @@ def decide(
     return {
         "action": "switch",
         "reason": "active_low",
-        "from": {"id": active.get("id"), "email": active.get("email"), "score": round(float(active_score), 2)},
-        "to": {"id": best.get("id"), "email": best.get("email"), "score": round(float(best.get("score")), 2)},
+        "from": {"id": active.get("id"), "email": active.get("email"),
+                 "short": active.get("short"), "score": round(float(active_score), 2)},
+        "to": {"id": best.get("id"), "email": best.get("email"),
+               "short": best.get("short"), "score": round(float(best.get("score")), 2)},
     }
 
 
@@ -348,7 +353,16 @@ def run_once(args, *, runner=subprocess.run, now: Optional[float] = None) -> Dic
     if last_switch_ts:
         active_acct = next((a for a in accounts if str(a.get("id")) == str(active_id)), None)
         active_short = str((active_acct or {}).get("providerAccountId") or "")[:8]
-        donor = adopt_post_switch_snapshot(snapshots, active_short, last_switch_ts, now=now_ts)
+        # Only the account we just switched AWAY from can hold stale-labelled
+        # snapshots from resumed sessions; other accounts' snapshots are theirs.
+        from_short = str(((state.get("last_switch_from") or {}) if isinstance(state.get("last_switch_from"), dict) else {}).get("short") or "")
+        donor = adopt_post_switch_snapshot(
+            snapshots,
+            active_short,
+            last_switch_ts,
+            now=now_ts,
+            allowed_donors={from_short} if from_short else None,
+        )
         if donor and active_short:
             snapshots[active_short] = dict(snapshots[donor], adopted_from=donor)
             reattributed_from = donor
@@ -359,6 +373,12 @@ def run_once(args, *, runner=subprocess.run, now: Optional[float] = None) -> Dic
     prev_active_id = state.get("last_active_id")
     observed_change = bool(active_row and prev_active_id and prev_active_id != active_row.get("id"))
     if observed_change:
+        prev_row = next((r for r in rows if str(r.get("id")) == str(prev_active_id)), None)
+        state["last_switch_from"] = {
+            "id": prev_active_id,
+            "email": (prev_row or {}).get("email"),
+            "short": (prev_row or {}).get("short"),
+        }
         state["last_switch_ts"] = now_ts
         state["last_switch_to"] = {
             "id": active_row.get("id"),
@@ -398,6 +418,10 @@ def run_once(args, *, runner=subprocess.run, now: Optional[float] = None) -> Dic
                 "last_switch_day": day,
                 "last_switch_from": decision["from"],
                 "last_switch_to": decision["to"],
+                # The switch already took effect: keep last_active_id in sync so
+                # the guard's hint check (last_active_id == last_switch_to.id)
+                # stays valid and the next run does not re-record a change.
+                "last_active_id": target,
                 "switch_day": day,
                 "switch_count_today": count + 1,
             })

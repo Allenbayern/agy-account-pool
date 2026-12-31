@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import threading
@@ -558,7 +559,8 @@ class DualPoolGuardTests(unittest.TestCase):
             self.assertIsNone(aq["remaining_pct"])
             self.assertIsNone(aq["sampled_epoch"])
             self.assertFalse(aq["external_paused"])
-            self.assertEqual(aq["account_alias"], redact_alias("bbbb2222"))
+            # Alias stays pinned to the snapshot account (stable across pending<->trusted).
+            self.assertEqual(aq["account_alias"], redact_alias("aaaa1111"))
             self.assertTrue(aq["account_alias"].startswith("acct-"))
         finally:
             dpg.DEFAULT_ORCA_AUTOSWITCH_STATE = old_hint
@@ -604,7 +606,7 @@ class DualPoolGuardTests(unittest.TestCase):
             self.assertIsNone(aq["remaining_pct"])
             self.assertIsNone(aq["sampled_epoch"])
             self.assertFalse(aq["external_paused"])
-            self.assertEqual(aq["account_alias"], redact_alias("ed509e15"))
+            self.assertEqual(aq["account_alias"], redact_alias("4a3d8bc8"))
             self.assertEqual(aq["observed_active_astra_windows"], 1)
 
             probe_guard = DualPoolGuard(
@@ -729,6 +731,57 @@ class DualPoolGuardTests(unittest.TestCase):
         )
         # 900s old but within the 1800s stale window -> still trusted (cap 4).
         self.assertEqual(upd["effective_cap"], 4)
+
+    def test_astra_stale_status_with_real_pause_reason_is_still_paused(self) -> None:
+        """B3: only a staleness-only pause is exempt; a real pause reason wins."""
+        astra_file = self.state_root / "astra-stale-real-pause.json"
+        astra_file.write_text(json.dumps({
+            "account_status": "stale",
+            "account_short": "4a3d8bc8",
+            "account_5h_remaining_pct": 86.0,
+            "account_5h_snapshot_ts": self.clock() - 900.0,
+            "account_5h_is_stale": True,
+            "account_quota_paused": True,
+            "account_quota_pause_reason": "quota_low",
+        }))
+        aq = read_live_astra_quota(astra_file)
+        self.assertTrue(aq["external_paused"])
+        self.assertEqual(aq["external_pause_reason"], "quota_low")
+
+    def test_lead_line_does_not_explode_while_idle(self) -> None:
+        """B4: an old snapshot with no turns in flight must not zero the cap."""
+        from agy_follow_lib import dual_pool_guard as dpg
+
+        guard = DualPoolGuard(
+            state_root=self.state_root / "idle-lead-root",
+            policies={"astra": PoolPolicy(stale_quota_sec=1800.0, cold_start_unknown_cap=1)},
+            clock=self.clock,
+        )
+        # Snapshot 900s old, 20% remaining, nothing in flight.
+        upd = guard.astra.update_quota(
+            remaining_pct=20.0,
+            sampled_epoch=self.clock() - 900.0,
+            account_alias="acct-aaaa1111",
+        )
+        self.assertEqual(upd["lead_line"]["lead_pct"], 5.0)
+        self.assertEqual(upd["effective_cap"], 4)
+
+    def test_create_false_is_strictly_readonly(self) -> None:
+        """B6: create=False must not mkdir/chmod/create lock files or audit."""
+        from agy_follow_lib import dual_pool_guard as dpg
+
+        missing = self.state_root / "does-not-exist"
+        DualPoolGuard(state_root=missing, create=False).status_all(readonly=True)
+        self.assertFalse(missing.exists())
+
+        existing = self.state_root / "perm-root"
+        existing.mkdir(mode=0o750)
+        os.chmod(existing, 0o750)
+        before = oct(existing.stat().st_mode & 0o777)
+        before_entries = sorted(p.name for p in existing.iterdir())
+        DualPoolGuard(state_root=existing, create=False).status_all(readonly=True)
+        self.assertEqual(oct(existing.stat().st_mode & 0o777), before)
+        self.assertEqual(sorted(p.name for p in existing.iterdir()), before_entries)
 
     def test_astra_quota_new_account_snapshot_and_same_account_hard_pause(self) -> None:
         from agy_follow_lib import dual_pool_guard as dpg
