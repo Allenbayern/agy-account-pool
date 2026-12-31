@@ -1,0 +1,360 @@
+=== py_compile (exit=0) ===
+
+
+=== cli_help (exit=0) ===
+usage: pool-stdio-proxy [-h] --protocol {codex,acp} [--state-dir STATE_DIR]
+                        [--framing {auto,ndjson,lsp}]
+                        [--default-model DEFAULT_MODEL]
+                        [--force-pool {astra,neon}] [--ttl TTL]
+                        [--queue-ttl QUEUE_TTL] [--wait-timeout WAIT_TIMEOUT]
+                        [--poll-interval POLL_INTERVAL]
+                        [--heartbeat-interval HEARTBEAT_INTERVAL]
+                        [--sync-interval SYNC_INTERVAL] [--no-sync-live]
+                        [--drain-grace DRAIN_GRACE] [--event-log EVENT_LOG]
+                        [--owner-id OWNER_ID]
+                        ...
+
+Optional stdio JSON-RPC proxy for dual-pool (Astra / Neon) guarding
+
+positional arguments:
+  command               Backend command after --
+
+options:
+  -h, --help            show this help message and exit
+  --protocol {codex,acp}
+                        Backend stdio protocol: codex (Astra
+                        turn/start->turn/completed) or acp (Neon
+                        session/prompt->response)
+  --state-dir STATE_DIR
+                        Private guard state root
+  --framing {auto,ndjson,lsp}
+                        JSON-RPC wire framing (default: auto-detect NDJSON or
+                        LSP Content-Length)
+  --default-model DEFAULT_MODEL
+                        Fallback model hint when requests omit model selection
+  --force-pool {astra,neon}
+                        Guard unknown/missing-model turns in this pool
+                        (explicit other models still pass through)
+  --ttl TTL             Lease TTL seconds
+  --queue-ttl QUEUE_TTL
+                        FIFO queue TTL seconds
+  --wait-timeout WAIT_TIMEOUT
+                        Max wait seconds per queued turn
+  --poll-interval POLL_INTERVAL
+                        Queue poll interval seconds
+  --heartbeat-interval HEARTBEAT_INTERVAL
+                        Lease heartbeat interval seconds
+  --sync-interval SYNC_INTERVAL
+                        Live read-only quota sync interval seconds
+  --no-sync-live        Disable live read-only quota snapshot sync
+  --drain-grace DRAIN_GRACE
+                        Drain grace seconds on client EOF or exit
+  --event-log EVENT_LOG
+                        Optional structural JSONL event log path (no payloads)
+  --owner-id OWNER_ID   Custom lease owner identifier
+
+=== unittest_dual_pool_guard (exit=0) ===
+test_atomic_window_handoff_preserves_slot_no_queue_jump (test_dual_pool_guard.DualPoolGuardTests.test_atomic_window_handoff_preserves_slot_no_queue_jump) ... ok
+test_cold_start_stale_invalid_and_corrupted_fail_safe (test_dual_pool_guard.DualPoolGuardTests.test_cold_start_stale_invalid_and_corrupted_fail_safe) ... ok
+test_dual_pool_4_plus_4_and_5th_queues_independently (test_dual_pool_guard.DualPoolGuardTests.test_dual_pool_4_plus_4_and_5th_queues_independently) ... ok
+test_dynamic_lead_line_triggers_early_stop_above_5pct (test_dual_pool_guard.DualPoolGuardTests.test_dynamic_lead_line_triggers_early_stop_above_5pct) ... ok
+test_hysteresis_immediate_drop_delayed_recovery_and_reset_clear (test_dual_pool_guard.DualPoolGuardTests.test_hysteresis_immediate_drop_delayed_recovery_and_reset_clear) ... ok
+test_idempotency_heartbeat_ttl_reclaim_and_switch_lock_expiry (test_dual_pool_guard.DualPoolGuardTests.test_idempotency_heartbeat_ttl_reclaim_and_switch_lock_expiry) ... ok
+test_multithreaded_4_plus_4_no_over_admission (test_dual_pool_guard.DualPoolGuardTests.test_multithreaded_4_plus_4_no_over_admission) ... ok
+test_redaction_and_live_snapshot_adapters (test_dual_pool_guard.DualPoolGuardTests.test_redaction_and_live_snapshot_adapters) ... ok
+test_run_cli_concurrent_4_plus_4_and_fifo_queue_independent_processes (test_dual_pool_guard.DualPoolGuardTests.test_run_cli_concurrent_4_plus_4_and_fifo_queue_independent_processes) ... ok
+test_run_cli_heartbeat_and_child_exit_propagation_and_release (test_dual_pool_guard.DualPoolGuardTests.test_run_cli_heartbeat_and_child_exit_propagation_and_release) ... ok
+test_run_cli_sigterm_forwards_and_releases_lease (test_dual_pool_guard.DualPoolGuardTests.test_run_cli_sigterm_forwards_and_releases_lease) ... ok
+test_run_cli_wait_timeout_cancels_cleanly_and_unknown_quota_fail_closed (test_dual_pool_guard.DualPoolGuardTests.test_run_cli_wait_timeout_cancels_cleanly_and_unknown_quota_fail_closed) ... ok
+test_stale_generation_429_ignored_and_classified_backoff (test_dual_pool_guard.DualPoolGuardTests.test_stale_generation_429_ignored_and_classified_backoff) ... ok
+test_switch_recovery_astra_gap_and_abort (test_dual_pool_guard.DualPoolGuardTests.test_switch_recovery_astra_gap_and_abort) ... ok
+test_sync_pool_live_readonly_isolation_and_cancel_or_release_race (test_dual_pool_guard.DualPoolGuardTests.test_sync_pool_live_readonly_isolation_and_cancel_or_release_race) ... ok
+test_tiered_caps_and_manual_6_unlock (test_dual_pool_guard.DualPoolGuardTests.test_tiered_caps_and_manual_6_unlock) ... ok
+
+----------------------------------------------------------------------
+Ran 16 tests in 2.881s
+
+OK
+
+=== unittest_stdio_pool_proxy (exit=0) ===
+test_explicit_models_and_passthrough (test_stdio_pool_proxy.TestModelClassification.test_explicit_models_and_passthrough) ... ok
+test_extract_model_config_options (test_stdio_pool_proxy.TestModelClassification.test_extract_model_config_options) ... ok
+test_acp_neon_5th_queues_cancel_and_model_switch_tracking (test_stdio_pool_proxy.TestStdioPoolProxy.test_acp_neon_5th_queues_cancel_and_model_switch_tracking) ... /usr/lib/python3.13/unittest/case.py:606: ResourceWarning: unclosed file <_io.FileIO name=5 mode='rb' closefd=True>
+  if method() is not None:
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+/usr/lib/python3.13/unittest/case.py:606: ResourceWarning: unclosed file <_io.FileIO name=7 mode='rb' closefd=True>
+  if method() is not None:
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+ok
+test_backend_crash_releases_active_leases_and_cancels_waiters (test_stdio_pool_proxy.TestStdioPoolProxy.test_backend_crash_releases_active_leases_and_cancels_waiters) ... ok
+test_codex_astra_5th_queues_and_non_target_passthrough (test_stdio_pool_proxy.TestStdioPoolProxy.test_codex_astra_5th_queues_and_non_target_passthrough) ... ok
+test_codex_cancel_request_while_queued (test_stdio_pool_proxy.TestStdioPoolProxy.test_codex_cancel_request_while_queued) ... ok
+test_codex_early_complete_and_error_release (test_stdio_pool_proxy.TestStdioPoolProxy.test_codex_early_complete_and_error_release) ... ok
+test_idle_long_lived_connection_holds_zero_slots (test_stdio_pool_proxy.TestStdioPoolProxy.test_idle_long_lived_connection_holds_zero_slots) ... /home/allen/Projects/agy-account-pool/tests/test_stdio_pool_proxy.py:420: ResourceWarning: unclosed file <_io.FileIO name=5 mode='rb' closefd=True>
+  h = _ProxyHarness(protocol=proto, state_dir=state_dir)
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+/home/allen/Projects/agy-account-pool/tests/test_stdio_pool_proxy.py:420: ResourceWarning: unclosed file <_io.FileIO name=7 mode='rb' closefd=True>
+  h = _ProxyHarness(protocol=proto, state_dir=state_dir)
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+/usr/lib/python3.13/unittest/case.py:606: ResourceWarning: unclosed file <_io.FileIO name=6 mode='rb' closefd=True>
+  if method() is not None:
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+/usr/lib/python3.13/unittest/case.py:606: ResourceWarning: unclosed file <_io.FileIO name=9 mode='rb' closefd=True>
+  if method() is not None:
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+ok
+test_lsp_content_length_framing_supported (test_stdio_pool_proxy.TestStdioPoolProxy.test_lsp_content_length_framing_supported) ... ok
+test_manual_cap_6_off_by_default_and_stale_fail_closed (test_stdio_pool_proxy.TestStdioPoolProxy.test_manual_cap_6_off_by_default_and_stale_fail_closed) ... ok
+
+----------------------------------------------------------------------
+Ran 10 tests in 4.009s
+
+OK
+
+=== live_sync_readonly_temp (exit=0) ===
+{
+  "astra": {
+    "account_alias": "acct-880a523f",
+    "active_lease_count": 0,
+    "backoff_active": false,
+    "backoff_class": "",
+    "backoff_retry_after_s": 0.0,
+    "effective_cap": 4,
+    "generation": 1,
+    "lead_line": {
+      "burn_p95_pct_per_s": 0.02,
+      "cold_start_priors_active": true,
+      "drain_s": 15.0,
+      "dynamic_raw_pct": 2.8364,
+      "inflight_count": 0,
+      "inflight_est_pct": 0.0,
+      "lead_pct": 5.0,
+      "safety_factor": 1.25,
+      "sample_delay_s": 83.454,
+      "static_floor_pct": 5.0,
+      "switch_p95_s": 15.0
+    },
+    "lead_stop_active": false,
+    "manual_cap": 4,
+    "observed_active_astra_windows": 3,
+    "pool": "astra",
+    "promoted": [],
+    "queue_depth": 0,
+    "quota_fresh": true,
+    "raw_tier_cap": 4,
+    "reasons": [],
+    "remaining_pct": 67.0,
+    "sampled_epoch": 1798695026.038,
+    "switch_in_progress": false,
+    "switch_mechanism": {
+      "execution_mode": "manual_only",
+      "gap": "no_authorized_astra_switcher",
+      "mechanism": "manual_or_orca_managed",
+      "note": "No authorized automated Codex account-switcher CLI exists; Orca owns codex-accounts and runtime provenance.",
+      "switch_available": false
+    },
+    "switch_recommended": false,
+    "tier_cap": 4
+  },
+  "neon": {
+    "account_alias": "acct-5dcd2137",
+    "active_lease_count": 0,
+    "backoff_active": false,
+    "backoff_class": "",
+    "backoff_retry_after_s": 0.0,
+    "effective_cap": 4,
+    "generation": 1,
+    "lead_line": {
+      "burn_p95_pct_per_s": 0.02,
+      "cold_start_priors_active": true,
+      "drain_s": 15.0,
+      "dynamic_raw_pct": 1.5,
+      "inflight_count": 0,
+      "inflight_est_pct": 0.0,
+      "lead_pct": 5.0,
+      "safety_factor": 1.25,
+      "sample_delay_s": 30.0,
+      "static_floor_pct": 5.0,
+      "switch_p95_s": 15.0
+    },
+    "lead_stop_active": false,
+    "manual_cap": 4,
+    "pool": "neon",
+    "promoted": [],
+    "queue_depth": 0,
+    "quota_fresh": true,
+    "raw_tier_cap": 4,
+    "reasons": [],
+    "remaining_pct": 43.96,
+    "sampled_epoch": 1798695108.364,
+    "switch_in_progress": false,
+    "switch_mechanism": {
+      "execution_mode": "dry_run_only_by_default",
+      "mechanism": "agy-account-follow",
+      "note": "Uses existing authorized agy-account-follow daemon/CLI; real switch disabled in guard by default.",
+      "switch_available": true
+    },
+    "switch_recommended": false,
+    "tier_cap": 4
+  }
+}
+
+=== live_status_manual_cap_check (exit=0) ===
+{
+  "pools": {
+    "astra": {
+      "account_alias": "acct-880a523f",
+      "active_lease_count": 0,
+      "active_leases": [],
+      "backoff_active": false,
+      "backoff_class": "",
+      "backoff_retry_after_s": 0.0,
+      "effective_cap": 4,
+      "generation": 1,
+      "lead_line": {
+        "burn_p95_pct_per_s": 0.02,
+        "cold_start_priors_active": true,
+        "drain_s": 15.0,
+        "dynamic_raw_pct": 2.8379,
+        "inflight_count": 0,
+        "inflight_est_pct": 0.0,
+        "lead_pct": 5.0,
+        "safety_factor": 1.25,
+        "sample_delay_s": 83.516,
+        "static_floor_pct": 5.0,
+        "switch_p95_s": 15.0
+      },
+      "lead_stop_active": false,
+      "manual_cap": 4,
+      "metrics": {
+        "accepted_429_total": 0,
+        "acquired_total": 0,
+        "corruption_fail_safe_total": 0,
+        "deduplicated_total": 0,
+        "handoffs_total": 0,
+        "promoted_total": 0,
+        "queued_total": 0,
+        "reclaimed_leases_total": 0,
+        "reclaimed_waiters_total": 0,
+        "released_total": 0,
+        "stale_429_ignored_total": 0,
+        "switch_lock_expired_total": 0,
+        "switches_total": 0
+      },
+      "pool": "astra",
+      "queue_depth": 0,
+      "quota_fresh": true,
+      "raw_tier_cap": 4,
+      "reasons": [],
+      "remaining_pct": 67.0,
+      "sampled_epoch": 1798695026.038,
+      "switch_in_progress": false,
+      "switch_mechanism": {
+        "execution_mode": "manual_only",
+        "gap": "no_authorized_astra_switcher",
+        "mechanism": "manual_or_orca_managed",
+        "note": "No authorized automated Codex account-switcher CLI exists; Orca owns codex-accounts and runtime provenance.",
+        "switch_available": false
+      },
+      "switch_recommended": false,
+      "tier_cap": 4,
+      "wait_queue": []
+    },
+    "neon": {
+      "account_alias": "acct-5dcd2137",
+      "active_lease_count": 0,
+      "active_leases": [],
+      "backoff_active": false,
+      "backoff_class": "",
+      "backoff_retry_after_s": 0.0,
+      "effective_cap": 4,
+      "generation": 1,
+      "lead_line": {
+        "burn_p95_pct_per_s": 0.02,
+        "cold_start_priors_active": true,
+        "drain_s": 15.0,
+        "dynamic_raw_pct": 1.5,
+        "inflight_count": 0,
+        "inflight_est_pct": 0.0,
+        "lead_pct": 5.0,
+        "safety_factor": 1.25,
+        "sample_delay_s": 30.0,
+        "static_floor_pct": 5.0,
+        "switch_p95_s": 15.0
+      },
+      "lead_stop_active": false,
+      "manual_cap": 4,
+      "metrics": {
+        "accepted_429_total": 0,
+        "acquired_total": 0,
+        "corruption_fail_safe_total": 0,
+        "deduplicated_total": 0,
+        "handoffs_total": 0,
+        "promoted_total": 0,
+        "queued_total": 0,
+        "reclaimed_leases_total": 0,
+        "reclaimed_waiters_total": 0,
+        "released_total": 0,
+        "stale_429_ignored_total": 0,
+        "switch_lock_expired_total": 0,
+        "switches_total": 0
+      },
+      "pool": "neon",
+      "queue_depth": 0,
+      "quota_fresh": true,
+      "raw_tier_cap": 4,
+      "reasons": [],
+      "remaining_pct": 43.96,
+      "sampled_epoch": 1798695108.364,
+      "switch_in_progress": false,
+      "switch_mechanism": {
+        "execution_mode": "dry_run_only_by_default",
+        "mechanism": "agy-account-follow",
+        "note": "Uses existing authorized agy-account-follow daemon/CLI; real switch disabled in guard by default.",
+        "switch_available": true
+      },
+      "switch_recommended": false,
+      "tier_cap": 4,
+      "wait_queue": []
+    }
+  },
+  "schema_version": 1,
+  "state_root": "/tmp/tmpkicz_ydn"
+}
+
+=== safety_checks ===
+{
+  "email_leak_in_live_sync_or_status": false,
+  "manual_caps_default": {
+    "astra": 4,
+    "neon": 4
+  },
+  "live_summary": {
+    "astra": {
+      "effective_cap": 4,
+      "remaining_pct": 67.0,
+      "account_alias": "acct-880a523f",
+      "active_lease_count": 0,
+      "manual_cap": 4
+    },
+    "neon": {
+      "effective_cap": 4,
+      "remaining_pct": 43.96,
+      "account_alias": "acct-5dcd2137",
+      "active_lease_count": 0,
+      "manual_cap": 4
+    }
+  },
+  "ts": 1798695109.562
+}
+
+=== git_status_short (exit=0) ===
+?? agy_follow_lib/dual_pool_guard.py
+?? agy_follow_lib/stdio_pool_proxy.py
+?? docs/dual-pool-stdio-proxy.md
+?? scripts/pool-guard
+?? scripts/pool-stdio-proxy
+?? tests/test_dual_pool_guard.py
+?? tests/test_stdio_pool_proxy.py
+
+=== overall_exit=0 ===

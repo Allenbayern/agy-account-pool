@@ -1,0 +1,245 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""CLI wrapper for dual-pool (Astra / Neon) concurrency guard.
+
+Does NOT trigger real account switches, modify credentials, touch sessions,
+or restart services. Safe to run in read-only live status mode.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any, Dict
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from agy_follow_lib.dual_pool_guard import (  # noqa: E402
+    DEFAULT_STATE_ROOT,
+    POOLS,
+    DualPoolGuard,
+)
+
+
+def _emit(payload: Dict[str, Any]) -> None:
+    sys.stdout.write(json.dumps(payload, indent=2, ensure_ascii=False, sort_keys=True) + "\n")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Dual-pool (Astra / Neon) guard CLI")
+    p.add_argument("--state-dir", default=str(DEFAULT_STATE_ROOT), help="Private guard state root")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sp_status = sub.add_parser("status", help="Show status for one or both pools")
+    sp_status.add_argument("--pool", choices=("all",) + POOLS, default="all")
+    sp_status.add_argument("--reclaim", action="store_true", help="Reclaim expired leases/waiters first")
+
+    sub.add_parser("sync-live", help="Read redacted live quota snapshots (no switching)")
+
+    sp_cap = sub.add_parser("set-manual-cap", help="Manually set pool cap to 4 or 6")
+    sp_cap.add_argument("--pool", choices=POOLS, required=True)
+    sp_cap.add_argument("--cap", type=int, choices=(4, 6), required=True)
+    sp_cap.add_argument("--confirm", action="store_true", help="Required for cap=6")
+    sp_cap.add_argument("--reason", default="")
+
+    sp_acq = sub.add_parser("acquire", help="Reserve an in-flight slot or enqueue FIFO")
+    sp_acq.add_argument("--pool", choices=POOLS, required=True)
+    sp_acq.add_argument("--request-id", required=True)
+    sp_acq.add_argument("--owner-id", required=True)
+    sp_acq.add_argument("--ttl", type=float, default=None)
+    sp_acq.add_argument("--queue-ttl", type=float, default=None)
+
+    sp_hb = sub.add_parser("heartbeat", help="Renew lease heartbeat")
+    sp_hb.add_argument("--pool", choices=POOLS, required=True)
+    sp_hb.add_argument("--lease-id", required=True)
+    sp_hb.add_argument("--owner-id", required=True)
+    sp_hb.add_argument("--ttl", type=float, default=None)
+
+    sp_rel = sub.add_parser("release", help="Release lease and promote FIFO waiters")
+    sp_rel.add_argument("--pool", choices=POOLS, required=True)
+    sp_rel.add_argument("--lease-id", required=True)
+    sp_rel.add_argument("--owner-id", required=True)
+    sp_rel.add_argument("--outcome", default="released")
+
+    sp_ho = sub.add_parser("handoff", help="Atomically transfer slot between windows")
+    sp_ho.add_argument("--pool", choices=POOLS, required=True)
+    sp_ho.add_argument("--handoff-id", required=True)
+    sp_ho.add_argument("--old-lease-id", required=True)
+    sp_ho.add_argument("--old-owner-id", required=True)
+    sp_ho.add_argument("--new-request-id", required=True)
+    sp_ho.add_argument("--new-owner-id", required=True)
+    sp_ho.add_argument("--bump-generation", action="store_true")
+
+    sp_429 = sub.add_parser("record-429", help="Record classified 429 with generation fence")
+    sp_429.add_argument("--pool", choices=POOLS, required=True)
+    sp_429.add_argument("--generation", type=int, default=None)
+    sp_429.add_argument("--account-alias", default="")
+    sp_429.add_argument("--error-kind", default="")
+    sp_429.add_argument("--hint", default="")
+    sp_429.add_argument("--http-status", type=int, default=429)
+    sp_429.add_argument("--retry-after", type=float, default=None)
+
+    sp_bs = sub.add_parser("begin-switch", help="Begin two-phase switch lock (dry-run only)")
+    sp_bs.add_argument("--pool", choices=POOLS, required=True)
+    sp_bs.add_argument("--owner-id", required=True)
+    sp_bs.add_argument("--reason", default="proactive")
+    sp_bs.add_argument("--target-alias", default="")
+
+    sp_cs = sub.add_parser("complete-switch", help="Complete or abort two-phase switch lock")
+    sp_cs.add_argument("--pool", choices=POOLS, required=True)
+    sp_cs.add_argument("--owner-id", required=True)
+    sp_cs.add_argument("--new-alias", default="")
+    sp_cs.add_argument("--new-rem-pct", type=float, default=None)
+    sp_cs.add_argument("--abort", action="store_true")
+
+    sp_rec = sub.add_parser("reclaim", help="Reclaim expired leases/waiters/switch locks")
+    sp_rec.add_argument("--pool", choices=("all",) + POOLS, default="all")
+
+    sp_run = sub.add_parser("run", help="Wrap a command with auto-sample, FIFO wait, heartbeat, and release")
+    sp_run.add_argument("--pool", choices=POOLS, required=True)
+    sp_run.add_argument("--request-id", default=None)
+    sp_run.add_argument("--owner-id", default=None)
+    sp_run.add_argument("--ttl", type=float, default=None)
+    sp_run.add_argument("--queue-ttl", type=float, default=None)
+    sp_run.add_argument("--wait-timeout", type=float, default=300.0)
+    sp_run.add_argument("--poll-interval", type=float, default=0.1)
+    sp_run.add_argument("--heartbeat-interval", type=float, default=None)
+    sp_run.add_argument("--sync-interval", type=float, default=5.0)
+    sp_run.add_argument("--no-sync-live", action="store_true", help="Skip live snapshot sampling before/during wait")
+    sp_run.add_argument("--no-pass-env", action="store_true", help="Do not inject POOL_GUARD_* env vars into child")
+    sp_run.add_argument("--report-json", default="", help="Write redacted JSON run summary to this file")
+    sp_run.add_argument("command", nargs=argparse.REMAINDER, help="Command after --")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    guard = DualPoolGuard(state_root=Path(args.state_dir))
+
+    if args.cmd == "status":
+        if args.pool == "all":
+            _emit(guard.status_all(readonly=not args.reclaim))
+        else:
+            _emit(guard.pool(args.pool).status(readonly=not args.reclaim))
+        return 0
+
+    if args.cmd == "sync-live":
+        _emit(guard.sync_live_readonly())
+        return 0
+
+    if args.cmd == "set-manual-cap":
+        res = guard.pool(args.pool).set_manual_cap(args.cap, confirm=args.confirm, reason=args.reason)
+        _emit(res)
+        return 0 if res.get("ok") else 2
+
+    if args.cmd == "acquire":
+        res = guard.pool(args.pool).acquire(
+            request_id=args.request_id,
+            owner_id=args.owner_id,
+            ttl_sec=args.ttl,
+            queue_ttl_sec=args.queue_ttl,
+        )
+        _emit(res)
+        return 0 if res.get("granted") else 10
+
+    if args.cmd == "heartbeat":
+        res = guard.pool(args.pool).heartbeat(
+            lease_id=args.lease_id, owner_id=args.owner_id, ttl_sec=args.ttl
+        )
+        _emit(res)
+        return 0 if res.get("ok") else 2
+
+    if args.cmd == "release":
+        res = guard.pool(args.pool).release(
+            lease_id=args.lease_id, owner_id=args.owner_id, outcome=args.outcome
+        )
+        _emit(res)
+        return 0 if res.get("ok") else 2
+
+    if args.cmd == "handoff":
+        res = guard.pool(args.pool).handoff(
+            handoff_id=args.handoff_id,
+            old_lease_id=args.old_lease_id,
+            old_owner_id=args.old_owner_id,
+            new_request_id=args.new_request_id,
+            new_owner_id=args.new_owner_id,
+            bump_generation=args.bump_generation,
+        )
+        _emit(res)
+        return 0 if res.get("ok") else 2
+
+    if args.cmd == "record-429":
+        res = guard.pool(args.pool).record_429(
+            request_generation=args.generation,
+            account_alias=args.account_alias,
+            error_kind=args.error_kind,
+            message_hint=args.hint,
+            http_status=args.http_status,
+            retry_after_sec=args.retry_after,
+        )
+        _emit(res)
+        return 0
+
+    if args.cmd == "begin-switch":
+        res = guard.pool(args.pool).begin_switch(
+            owner_id=args.owner_id, reason=args.reason, target_alias=args.target_alias
+        )
+        _emit(res)
+        return 0 if res.get("ok") else 3
+
+    if args.cmd == "complete-switch":
+        res = guard.pool(args.pool).complete_switch(
+            owner_id=args.owner_id,
+            new_account_alias=args.new_alias,
+            new_remaining_pct=args.new_rem_pct,
+            success=not args.abort,
+        )
+        _emit(res)
+        return 0 if res.get("ok") else 3
+
+    if args.cmd == "reclaim":
+        if args.pool == "all":
+            _emit({p: guard.pool(p).reclaim() for p in POOLS})
+        else:
+            _emit(guard.pool(args.pool).reclaim())
+        return 0
+
+    if args.cmd == "run":
+        cmd = list(args.command)
+        if cmd and cmd[0] == "--":
+            cmd = cmd[1:]
+        if not cmd:
+            sys.stderr.write("pool-guard run: missing command after --\n")
+            return 2
+        sync_fn = None if args.no_sync_live else (lambda: guard.sync_pool_live_readonly(args.pool))
+        res = guard.pool(args.pool).run_command(
+            cmd,
+            request_id=args.request_id,
+            owner_id=args.owner_id,
+            ttl_sec=args.ttl,
+            queue_ttl_sec=args.queue_ttl,
+            wait_timeout_sec=args.wait_timeout,
+            poll_interval_sec=args.poll_interval,
+            heartbeat_interval_sec=args.heartbeat_interval,
+            sync_fn=sync_fn,
+            sync_interval_sec=args.sync_interval,
+            pass_env=not args.no_pass_env,
+            install_signal_handlers=True,
+        )
+        if args.report_json:
+            rp = Path(args.report_json)
+            rp.parent.mkdir(parents=True, exist_ok=True)
+            rp.write_text(json.dumps(res, indent=2, ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8")
+        elif not res.get("ok") and res.get("status") != "completed":
+            sys.stderr.write(json.dumps(res, ensure_ascii=False, sort_keys=True) + "\n")
+        return int(res.get("exit_code", 1))
+
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

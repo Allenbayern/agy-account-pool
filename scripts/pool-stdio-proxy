@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Optional standalone stdio JSON-RPC proxy CLI for dual-pool guarding.
+
+Usage examples:
+  pool-stdio-proxy --protocol codex -- codex app-server
+  pool-stdio-proxy --protocol acp   -- agy acp
+
+Does NOT modify PATH, intercept non-stdio traffic, perform real account switches,
+unlock manual_cap=6, log protocol payloads, or restart services.
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from agy_follow_lib.dual_pool_guard import DEFAULT_STATE_ROOT, POOLS  # noqa: E402
+from agy_follow_lib.stdio_pool_proxy import PROTOCOL_POOL, ProxyConfig, StdioPoolProxy  # noqa: E402
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        description="Optional stdio JSON-RPC proxy for dual-pool (Astra / Neon) guarding"
+    )
+    p.add_argument(
+        "--protocol",
+        choices=tuple(PROTOCOL_POOL.keys()),
+        required=True,
+        help="Backend stdio protocol: codex (Astra turn/start->turn/completed) or acp (Neon session/prompt->response)",
+    )
+    p.add_argument("--state-dir", default=str(DEFAULT_STATE_ROOT), help="Private guard state root")
+    p.add_argument(
+        "--framing",
+        choices=("auto", "ndjson", "lsp"),
+        default="auto",
+        help="JSON-RPC wire framing (default: auto-detect NDJSON or LSP Content-Length)",
+    )
+    p.add_argument("--default-model", default=None, help="Fallback model hint when requests omit model selection")
+    p.add_argument(
+        "--force-pool",
+        choices=POOLS,
+        default=None,
+        help="Guard unknown/missing-model turns in this pool (explicit other models still pass through)",
+    )
+    p.add_argument("--ttl", type=float, default=None, help="Lease TTL seconds")
+    p.add_argument("--queue-ttl", type=float, default=None, help="FIFO queue TTL seconds")
+    p.add_argument("--wait-timeout", type=float, default=300.0, help="Max wait seconds per queued turn")
+    p.add_argument("--poll-interval", type=float, default=0.05, help="Queue poll interval seconds")
+    p.add_argument("--heartbeat-interval", type=float, default=None, help="Lease heartbeat interval seconds")
+    p.add_argument("--sync-interval", type=float, default=5.0, help="Live read-only quota sync interval seconds")
+    p.add_argument("--stale-quota-sec", type=float, default=None, help="Override quota staleness threshold seconds")
+    p.add_argument(
+        "--unknown-cap",
+        type=int,
+        choices=(0, 1),
+        default=None,
+        help="Override cold-start/stale probe cap (0=fail-closed default, 1=allow 1 probe turn when not paused/exhausted)",
+    )
+    p.add_argument("--no-sync-live", action="store_true", help="Disable live read-only quota snapshot sync")
+    p.add_argument("--drain-grace", type=float, default=2.0, help="Drain grace seconds on client EOF or exit")
+    p.add_argument("--event-log", default="", help="Optional structural JSONL event log path (no payloads)")
+    p.add_argument("--owner-id", default=None, help="Custom lease owner identifier")
+    p.add_argument("command", nargs=argparse.REMAINDER, help="Backend command after --")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    cmd = list(args.command)
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+    if not cmd:
+        sys.stderr.write("pool-stdio-proxy: missing backend command after --\n")
+        return 2
+
+    cfg = ProxyConfig(
+        protocol=args.protocol,
+        command=cmd,
+        state_root=Path(args.state_dir),
+        framing=args.framing,
+        default_model=args.default_model,
+        force_pool=args.force_pool,
+        ttl_sec=args.ttl,
+        queue_ttl_sec=args.queue_ttl,
+        wait_timeout_sec=args.wait_timeout,
+        poll_interval_sec=args.poll_interval,
+        heartbeat_interval_sec=args.heartbeat_interval,
+        sync_interval_sec=args.sync_interval,
+        stale_quota_sec=args.stale_quota_sec,
+        unknown_cap=args.unknown_cap,
+        sync_live=not args.no_sync_live,
+        drain_grace_sec=args.drain_grace,
+        event_log_path=Path(args.event_log) if args.event_log else None,
+        owner_id=args.owner_id,
+    )
+    proxy = StdioPoolProxy(cfg)
+    return proxy.run(install_signal_handlers=True)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

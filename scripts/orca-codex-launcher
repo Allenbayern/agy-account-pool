@@ -1,0 +1,134 @@
+#!/bin/sh
+# pool44-1231: Dedicated Orca launcher for codex (Astra pool, cap=4, 6 OFF).
+# Always execs the absolute original /home/allen/bin/codex to prevent recursion
+# and preserve CODEX_HOME resolution, env, args, and permissions.
+# Only wraps stdio `codex app-server` (non-stdio `--listen`, subcommands,
+# help/version, and non-app-server commands pass straight through).
+set -eu
+
+REAL_CODEX="/home/allen/bin/codex"
+DEFAULT_PROXY="/home/allen/Projects/agy-account-pool/scripts/pool-stdio-proxy"
+PROXY_BIN="${POOL44_PROXY_BIN:-$DEFAULT_PROXY}"
+STATE_DIR="${POOL44_STATE_DIR:-$HOME/.local/state/pool44-1231/state}"
+EVENT_LOG="${POOL44_EVENT_LOG:-}"
+
+log_hit() {
+  mode="$1"
+  reason="$2"
+  [ -n "$EVENT_LOG" ] || return 0
+  ts=$(date -u +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || echo "")
+  (
+    umask 077
+    printf '{"event":"launcher_decision","mode":"%s","protocol":"codex","reason":"%s","ts":"%s","wrapper":"codex"}\n' \
+      "$mode" "$reason" "$ts" >> "$EVENT_LOG"
+  ) 2>/dev/null || true
+}
+
+if [ "${POOL44_PROXY_DISABLE:-0}" = "1" ]; then
+  log_hit "passthrough" "kill_switch"
+  exec "$REAL_CODEX" "$@"
+fi
+
+# Parse top-level flags before positional subcommand.
+subcmd=""
+expect_val=0
+non_stdio=0
+is_meta=0
+after_subcmd=0
+app_server_subcmd=""
+
+for arg in "$@"; do
+  if [ "$arg" = "--" ]; then
+    break
+  fi
+  if [ "$expect_val" -eq 1 ]; then
+    expect_val=0
+    continue
+  fi
+  case "$arg" in
+    -h|--help|-V|--version)
+      is_meta=1
+      break
+      ;;
+    --listen|--listen=*)
+      non_stdio=1
+      ;;
+  esac
+  if [ "$after_subcmd" -eq 0 ]; then
+    case "$arg" in
+      -c|--config|-C|--cd|-m|--model|-p|--profile|-s|--sandbox|-a|--ask-for-approval|\
+      --add-dir|-i|--image|--local-provider|--enable|--disable|--output-schema|\
+      -o|--output-last-message|--color|--listen)
+        expect_val=1
+        ;;
+      -*)
+        ;;
+      *)
+        subcmd="$arg"
+        after_subcmd=1
+        ;;
+    esac
+  else
+    case "$arg" in
+      -c|--config|-C|--cd|-m|--model|-p|--profile|-s|--sandbox|-a|--ask-for-approval|\
+      --add-dir|-i|--image|--local-provider|--enable|--disable|--listen)
+        expect_val=1
+        ;;
+      -*)
+        ;;
+      *)
+        if [ -z "$app_server_subcmd" ]; then
+          app_server_subcmd="$arg"
+        fi
+        ;;
+    esac
+  fi
+done
+
+if [ "$is_meta" -eq 1 ]; then
+  log_hit "passthrough" "help_or_version"
+  exec "$REAL_CODEX" "$@"
+fi
+
+if [ "$subcmd" != "app-server" ]; then
+  log_hit "passthrough" "non_app_server"
+  exec "$REAL_CODEX" "$@"
+fi
+
+if [ "$non_stdio" -eq 1 ]; then
+  log_hit "passthrough" "non_stdio_listen"
+  exec "$REAL_CODEX" "$@"
+fi
+
+if [ -n "$app_server_subcmd" ]; then
+  log_hit "passthrough" "app_server_subcommand"
+  exec "$REAL_CODEX" "$@"
+fi
+
+if [ ! -x "$PROXY_BIN" ] || ! command -v python3 >/dev/null 2>&1; then
+  log_hit "passthrough" "proxy_unavailable"
+  exec "$REAL_CODEX" "$@"
+fi
+
+log_hit "guarded" "stdio_app_server"
+
+if [ -n "$EVENT_LOG" ]; then
+  exec "$PROXY_BIN" \
+    --protocol codex \
+    --state-dir "$STATE_DIR" \
+    --stale-quota-sec 600 \
+    --unknown-cap 1 \
+    --sync-interval 5 \
+    --wait-timeout 300 \
+    --event-log "$EVENT_LOG" \
+    -- "$REAL_CODEX" "$@"
+else
+  exec "$PROXY_BIN" \
+    --protocol codex \
+    --state-dir "$STATE_DIR" \
+    --stale-quota-sec 600 \
+    --unknown-cap 1 \
+    --sync-interval 5 \
+    --wait-timeout 300 \
+    -- "$REAL_CODEX" "$@"
+fi

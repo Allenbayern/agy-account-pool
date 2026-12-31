@@ -1,0 +1,101 @@
+#!/bin/sh
+# pool44-1231: Dedicated Orca launcher for agy (Neon pool, cap=4, 6 OFF).
+# Always execs the absolute original /home/allen/.local/bin/agy to prevent
+# recursion and preserve agy-swap, dsh-agy-shim v2, agy-account-follow JIT,
+# compact override, and ruoyu-acp-compact untouched.
+# Only wraps stdio `agy acp`; all other commands/flags pass straight through.
+set -eu
+
+REAL_AGY="/home/allen/.local/bin/agy"
+DEFAULT_PROXY="/home/allen/Projects/agy-account-pool/scripts/pool-stdio-proxy"
+PROXY_BIN="${POOL44_PROXY_BIN:-$DEFAULT_PROXY}"
+STATE_DIR="${POOL44_STATE_DIR:-$HOME/.local/state/pool44-1231/state}"
+EVENT_LOG="${POOL44_EVENT_LOG:-}"
+
+log_hit() {
+  mode="$1"
+  reason="$2"
+  [ -n "$EVENT_LOG" ] || return 0
+  ts=$(date -u +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || echo "")
+  (
+    umask 077
+    printf '{"event":"launcher_decision","mode":"%s","protocol":"acp","reason":"%s","ts":"%s","wrapper":"agy"}\n' \
+      "$mode" "$reason" "$ts" >> "$EVENT_LOG"
+  ) 2>/dev/null || true
+}
+
+if [ "${POOL44_PROXY_DISABLE:-0}" = "1" ]; then
+  log_hit "passthrough" "kill_switch"
+  exec "$REAL_AGY" "$@"
+fi
+
+subcmd=""
+expect_val=0
+is_meta=0
+
+for arg in "$@"; do
+  if [ "$arg" = "--" ]; then
+    break
+  fi
+  if [ "$expect_val" -eq 1 ]; then
+    expect_val=0
+    continue
+  fi
+  case "$arg" in
+    -h|--help|-v|--version)
+      is_meta=1
+      break
+      ;;
+    --add-dir|--gemini-dir|--app-data-dir|--model|--effort|--mode|--settings|\
+    --conversation|--resume|--mcp-config|--output-format|--input-format|\
+    --permission-mode|--max-turns|--working-dir|--cwd|--system-prompt|\
+    --append-system-prompt|--allowedTools|--disallowedTools)
+      expect_val=1
+      ;;
+    -*)
+      ;;
+    *)
+      if [ -z "$subcmd" ]; then
+        subcmd="$arg"
+      fi
+      ;;
+  esac
+done
+
+if [ "$is_meta" -eq 1 ]; then
+  log_hit "passthrough" "help_or_version"
+  exec "$REAL_AGY" "$@"
+fi
+
+if [ "$subcmd" != "acp" ]; then
+  log_hit "passthrough" "non_acp"
+  exec "$REAL_AGY" "$@"
+fi
+
+if [ ! -x "$PROXY_BIN" ] || ! command -v python3 >/dev/null 2>&1; then
+  log_hit "passthrough" "proxy_unavailable"
+  exec "$REAL_AGY" "$@"
+fi
+
+log_hit "guarded" "stdio_acp"
+
+if [ -n "$EVENT_LOG" ]; then
+  exec "$PROXY_BIN" \
+    --protocol acp \
+    --state-dir "$STATE_DIR" \
+    --stale-quota-sec 300 \
+    --unknown-cap 0 \
+    --sync-interval 5 \
+    --wait-timeout 300 \
+    --event-log "$EVENT_LOG" \
+    -- "$REAL_AGY" "$@"
+else
+  exec "$PROXY_BIN" \
+    --protocol acp \
+    --state-dir "$STATE_DIR" \
+    --stale-quota-sec 300 \
+    --unknown-cap 0 \
+    --sync-interval 5 \
+    --wait-timeout 300 \
+    -- "$REAL_AGY" "$@"
+fi
