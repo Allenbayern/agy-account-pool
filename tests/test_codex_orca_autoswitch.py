@@ -148,6 +148,87 @@ class CodexOrcaAutoswitchTests(unittest.TestCase):
             self.assertEqual(state["last_switch_to"]["id"], "id-other")
             self.assertEqual(state["switch_count_today"], 1)
 
+    def test_adopt_post_switch_snapshot_picks_freshest_donor(self) -> None:
+        now = 1_700_000_000.0
+        snaps = {
+            "aaaa1111": {"ts": "2023-11-14T20:00:00Z", "primary": {"used_percent": 10.0}},
+            "bbbb2222": {"ts": "2023-11-14T22:00:00Z", "primary": {"used_percent": 97.0}},
+            "cccc3333": {"ts": "2023-11-14T21:30:00Z", "primary": {"used_percent": 40.0}},
+        }
+        switch_ts = now - 3600.0
+        self.assertEqual(
+            mod.adopt_post_switch_snapshot(snaps, "aaaa1111", switch_ts, now=now), "bbbb2222"
+        )
+        # Active account already has its own post-switch snapshot -> no adoption.
+        snaps["aaaa1111"]["ts"] = "2023-11-14T21:59:00Z"
+        self.assertIsNone(
+            mod.adopt_post_switch_snapshot(snaps, "aaaa1111", switch_ts, now=now)
+        )
+        # Donor older than max_age_sec is ignored.
+        snaps["aaaa1111"]["ts"] = "2023-11-14T20:00:00Z"
+        self.assertIsNone(
+            mod.adopt_post_switch_snapshot(snaps, "aaaa1111", switch_ts, now=now, max_age_sec=60.0)
+        )
+
+    def test_run_once_uses_post_switch_snapshot_instead_of_stale_active_score(self) -> None:
+        now = 1_700_000_000.0
+        calls = []
+
+        def runner(cmd, **kwargs):
+            calls.append(cmd)
+            if "list" in cmd:
+                return _FakeProc(0, json.dumps({"ok": True, "result": {
+                    "accounts": [
+                        {"id": "id-active", "email": "active@x", "providerAccountId": "aaaa1111-0000"},
+                        {"id": "id-old", "email": "old@x", "providerAccountId": "bbbb2222-0000"},
+                        {"id": "id-healthy", "email": "healthy@x", "providerAccountId": "cccc3333-0000"},
+                    ],
+                    "activeAccountId": "id-active",
+                }}))
+            return _FakeProc(0, json.dumps({"ok": True}))
+
+        def snap_line(creator: str, ts: str, used: float) -> list:
+            return [
+                {"timestamp": ts, "type": "session_meta",
+                 "payload": {"id": "s", "creator_account_id": creator}},
+                {"timestamp": ts, "type": "event_msg",
+                 "payload": {"type": "token_count", "rate_limits": {
+                     "limit_id": "codex",
+                     "primary": {"used_percent": used, "resets_at": int(now + 3600)},
+                     "secondary": {"used_percent": used, "resets_at": int(now + 86400)}}}},
+            ]
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sess = root / "sessions"
+            sess.mkdir()
+            # Active account's own snapshot predates the switch (stale 82% score).
+            (sess / "rollout-active.jsonl").write_text("\n".join(json.dumps(x) for x in
+                snap_line("aaaa1111-0000-0000-0000-000000000000", "2023-11-14T20:00:00Z", 18.0)
+            ) + "\n", encoding="utf-8")
+            # Resumed session created under the old account keeps emitting post-switch.
+            (sess / "rollout-old.jsonl").write_text("\n".join(json.dumps(x) for x in
+                snap_line("bbbb2222-0000-0000-0000-000000000000", "2023-11-14T22:10:00Z", 97.0)
+            ) + "\n", encoding="utf-8")
+            # Healthy candidate.
+            (sess / "rollout-healthy.jsonl").write_text("\n".join(json.dumps(x) for x in
+                snap_line("cccc3333-0000-0000-0000-000000000000", "2023-11-14T22:05:00Z", 10.0)
+            ) + "\n", encoding="utf-8")
+            state_dir = root / "state"
+            state_dir.mkdir()
+            (state_dir / "state.json").write_text(json.dumps({
+                "last_active_id": "id-active",
+                "last_switch_ts": now - 1800.0,
+            }), encoding="utf-8")
+
+            args = mod.build_parser().parse_args([
+                "--orca-cli", "/bin/true", "--sessions-dir", str(sess), "--state-dir", str(state_dir),
+            ])
+            res = mod.run_once(args, runner=runner, now=now)
+            self.assertEqual(res.get("reattributed_snapshot_from"), "bbbb2222")
+            self.assertEqual(res["decision"]["action"], "switch")
+            self.assertEqual(res["decision"]["to"]["id"], "id-healthy")
+
 
 if __name__ == "__main__":
     unittest.main()

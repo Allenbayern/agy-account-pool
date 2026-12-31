@@ -196,6 +196,55 @@ def build_table(
     return rows
 
 
+def _iso_epoch(ts: str) -> Optional[float]:
+    if not ts:
+        return None
+    try:
+        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def adopt_post_switch_snapshot(
+    snapshots: Dict[str, Dict[str, Any]],
+    active_short: Optional[str],
+    last_switch_ts: float,
+    *,
+    now: float,
+    max_age_sec: float = 3600.0,
+) -> Optional[str]:
+    """Pick a post-switch snapshot to credit to the active account.
+
+    Resumed codex sessions keep the ``creator_account_id`` written when they
+    were created, so after an Orca account switch their fresh ``rate_limits``
+    snapshots keep landing under the OLD account's short id. When the active
+    account has no snapshot newer than the switch, adopt the newest post-switch
+    snapshot (still fresh within ``max_age_sec``) as the active account's quota
+    instead of trusting the active account's stale pre-switch snapshot.
+    """
+    if not active_short or not last_switch_ts:
+        return None
+    own_epoch = _iso_epoch(str((snapshots.get(active_short) or {}).get("ts") or ""))
+    if own_epoch is not None and own_epoch > last_switch_ts:
+        return None
+    best_short: Optional[str] = None
+    best_epoch: Optional[float] = None
+    for short, snap in snapshots.items():
+        if short == active_short:
+            continue
+        ep = _iso_epoch(str(snap.get("ts") or ""))
+        if ep is None or ep <= last_switch_ts:
+            continue
+        if now - ep > max_age_sec:
+            continue
+        if best_epoch is None or ep > best_epoch:
+            best_short, best_epoch = short, ep
+    return best_short
+
+
 def decide(
     rows: List[Dict[str, Any]],
     *,
@@ -292,6 +341,17 @@ def run_once(args, *, runner=subprocess.run, now: Optional[float] = None) -> Dic
     state = _load_state(state_path)
     accounts, active_id = load_orca_accounts(Path(args.orca_cli), runner=runner)
     snapshots = scan_rollout_rate_limits(Path(args.sessions_dir), now_ts, scan_days=args.scan_days)
+    # Resumed sessions keep the old creator_account_id; credit their post-switch
+    # snapshots to the active account so its quota is not read from stale data.
+    reattributed_from: Optional[str] = None
+    last_switch_ts = float(state.get("last_switch_ts") or 0.0)
+    if last_switch_ts:
+        active_acct = next((a for a in accounts if str(a.get("id")) == str(active_id)), None)
+        active_short = str((active_acct or {}).get("providerAccountId") or "")[:8]
+        donor = adopt_post_switch_snapshot(snapshots, active_short, last_switch_ts, now=now_ts)
+        if donor and active_short:
+            snapshots[active_short] = dict(snapshots[donor], adopted_from=donor)
+            reattributed_from = donor
     rows = build_table(accounts, active_id, snapshots, now_ts)
     # Record any observed active-account change (covers manual `orca account select`
     # too) so downstream consumers (pool44 astra guard) know a switch just happened.
@@ -322,6 +382,8 @@ def run_once(args, *, runner=subprocess.run, now: Optional[float] = None) -> Dic
     )
     result: Dict[str, Any] = {"ts": now_ts, "decision": decision, "accounts": rows,
                               "observed_active_change": observed_change}
+    if reattributed_from:
+        result["reattributed_snapshot_from"] = reattributed_from
 
     if decision.get("action") == "switch" and not args.dry_run:
         target = decision["to"]["id"]
