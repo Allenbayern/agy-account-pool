@@ -554,7 +554,7 @@ class DualPoolGuardTests(unittest.TestCase):
         try:
             # Missing provenance file falls back gracefully to trusting the hint.
             dpg.DEFAULT_ORCA_AUTOSWITCH_STATE = hint_file
-            aq = read_live_astra_quota(astra_file)
+            aq = read_live_astra_quota(astra_file, now=self.clock())
             self.assertEqual(aq["source"], "orca_account_switch_pending")
             self.assertIsNone(aq["remaining_pct"])
             self.assertIsNone(aq["sampled_epoch"])
@@ -601,7 +601,7 @@ class DualPoolGuardTests(unittest.TestCase):
         try:
             dpg.DEFAULT_ORCA_AUTOSWITCH_STATE = hint_file
             dpg.DEFAULT_ORCA_AUTH_PROVENANCE = prov_file
-            aq = read_live_astra_quota(astra_file)
+            aq = read_live_astra_quota(astra_file, now=self.clock())
             self.assertEqual(aq["source"], "orca_account_switch_pending")
             self.assertIsNone(aq["remaining_pct"])
             self.assertIsNone(aq["sampled_epoch"])
@@ -782,6 +782,61 @@ class DualPoolGuardTests(unittest.TestCase):
         DualPoolGuard(state_root=existing, create=False).status_all(readonly=True)
         self.assertEqual(oct(existing.stat().st_mode & 0o777), before)
         self.assertEqual(sorted(p.name for p in existing.iterdir()), before_entries)
+
+    def test_astra_mismatch_pause_after_grace_is_hard_pause(self) -> None:
+        """B2: beyond the post-switch grace window a mismatched low/paused snapshot
+        must keep its hard-pause signal (no permanent probe allowance)."""
+        from agy_follow_lib import dual_pool_guard as dpg
+
+        switch_ts = self.clock() - 2000.0
+        astra_file = self.state_root / "astra-late-mismatch.json"
+        astra_file.write_text(json.dumps({
+            "account_status": "ok",
+            "account_short": "4a3d8bc8",
+            "account_5h_remaining_pct": 3.0,
+            "account_5h_snapshot_ts": self.clock() - 10.0,
+            "account_5h_resets_at": self.clock() + 3600,
+            "account_5h_is_stale": False,
+            "account_quota_paused": True,
+            "account_quota_pause_reason": "quota_low",
+        }))
+        hint_file = self.state_root / "autoswitch-late-mismatch.json"
+        hint_file.write_text(json.dumps({
+            "last_active_id": "id-new",
+            "last_switch_ts": switch_ts,
+            "last_switch_to": {"id": "id-new", "short": "ed509e15", "score": 82.0},
+        }))
+        old_hint = dpg.DEFAULT_ORCA_AUTOSWITCH_STATE
+        old_prov = dpg.DEFAULT_ORCA_AUTH_PROVENANCE
+        try:
+            dpg.DEFAULT_ORCA_AUTOSWITCH_STATE = hint_file
+            dpg.DEFAULT_ORCA_AUTH_PROVENANCE = self.state_root / "no-prov.json"
+            aq = read_live_astra_quota(astra_file)
+            self.assertEqual(aq["source"], "codex-usage-monitor")
+            self.assertTrue(aq["external_paused"])
+            self.assertEqual(aq["external_pause_reason"], "quota_low")
+        finally:
+            dpg.DEFAULT_ORCA_AUTOSWITCH_STATE = old_hint
+            dpg.DEFAULT_ORCA_AUTH_PROVENANCE = old_prov
+
+    def test_lead_line_bounded_after_repeated_old_snapshots(self) -> None:
+        """B4: repeated syncs of an old snapshot must not accumulate large delays."""
+        guard = DualPoolGuard(
+            state_root=self.state_root / "repeat-old-root",
+            policies={"astra": PoolPolicy(stale_quota_sec=1800.0, cold_start_unknown_cap=1)},
+            clock=self.clock,
+        )
+        upd = None
+        for i in range(5):
+            upd = guard.astra.update_quota(
+                remaining_pct=20.0,
+                sampled_epoch=self.clock() - 900.0 + i,
+                account_alias="acct-aaaa1111",
+            )
+            self.clock.advance(2.0)
+        assert upd is not None
+        self.assertLessEqual(upd["lead_line"]["lead_pct"], 10.0)
+        self.assertEqual(upd["effective_cap"], 4)
 
     def test_astra_quota_new_account_snapshot_and_same_account_hard_pause(self) -> None:
         from agy_follow_lib import dual_pool_guard as dpg

@@ -219,6 +219,8 @@ class CodexOrcaAutoswitchTests(unittest.TestCase):
             (state_dir / "state.json").write_text(json.dumps({
                 "last_active_id": "id-active",
                 "last_switch_ts": now - 1800.0,
+                "last_switch_from": {"id": "id-old", "short": "bbbb2222"},
+                "last_switch_to": {"id": "id-active", "short": "aaaa1111"},
             }), encoding="utf-8")
 
             args = mod.build_parser().parse_args([

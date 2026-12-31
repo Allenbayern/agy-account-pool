@@ -346,26 +346,6 @@ def run_once(args, *, runner=subprocess.run, now: Optional[float] = None) -> Dic
     state = _load_state(state_path)
     accounts, active_id = load_orca_accounts(Path(args.orca_cli), runner=runner)
     snapshots = scan_rollout_rate_limits(Path(args.sessions_dir), now_ts, scan_days=args.scan_days)
-    # Resumed sessions keep the old creator_account_id; credit their post-switch
-    # snapshots to the active account so its quota is not read from stale data.
-    reattributed_from: Optional[str] = None
-    last_switch_ts = float(state.get("last_switch_ts") or 0.0)
-    if last_switch_ts:
-        active_acct = next((a for a in accounts if str(a.get("id")) == str(active_id)), None)
-        active_short = str((active_acct or {}).get("providerAccountId") or "")[:8]
-        # Only the account we just switched AWAY from can hold stale-labelled
-        # snapshots from resumed sessions; other accounts' snapshots are theirs.
-        from_short = str(((state.get("last_switch_from") or {}) if isinstance(state.get("last_switch_from"), dict) else {}).get("short") or "")
-        donor = adopt_post_switch_snapshot(
-            snapshots,
-            active_short,
-            last_switch_ts,
-            now=now_ts,
-            allowed_donors={from_short} if from_short else None,
-        )
-        if donor and active_short:
-            snapshots[active_short] = dict(snapshots[donor], adopted_from=donor)
-            reattributed_from = donor
     rows = build_table(accounts, active_id, snapshots, now_ts)
     # Record any observed active-account change (covers manual `orca account select`
     # too) so downstream consumers (pool44 astra guard) know a switch just happened.
@@ -395,6 +375,31 @@ def run_once(args, *, runner=subprocess.run, now: Optional[float] = None) -> Dic
         })
     if active_row:
         state["last_active_id"] = active_row.get("id")
+
+    # Resumed sessions keep the old creator_account_id; credit their post-switch
+    # snapshots to the active account so its quota is not read from stale data.
+    # Done AFTER the observed-change bookkeeping above, and only from the account
+    # we actually switched away from (no donor -> no adoption).
+    reattributed_from: Optional[str] = None
+    last_switch_ts = float(state.get("last_switch_ts") or 0.0)
+    if last_switch_ts and active_row:
+        to_id = str((state.get("last_switch_to") or {}).get("id") or "") if isinstance(state.get("last_switch_to"), dict) else ""
+        from_short = str(((state.get("last_switch_from") or {}) if isinstance(state.get("last_switch_from"), dict) else {}).get("short") or "")
+        active_short = str(active_row.get("short") or "")
+        # Guard against stale switch bookkeeping: only adopt while the recorded
+        # switch target still matches the account that is active now.
+        if from_short and active_short and (not to_id or to_id == str(active_row.get("id"))):
+            donor = adopt_post_switch_snapshot(
+                snapshots,
+                active_short,
+                last_switch_ts,
+                now=now_ts,
+                allowed_donors={from_short},
+            )
+            if donor:
+                snapshots[active_short] = dict(snapshots[donor], adopted_from=donor)
+                reattributed_from = donor
+                rows = build_table(accounts, active_id, snapshots, now_ts)
 
     decision = decide(
         rows, now=now_ts, out_pct=args.out_pct, in_pct=args.in_pct,

@@ -34,6 +34,10 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 SCHEMA_VERSION = 1
 POOLS = ("astra", "neon")
 
+# After an Orca account switch, a mismatched-label low/paused snapshot is
+# treated as "switch pending" (probe cap) only for this many seconds.
+SWITCH_PENDING_GRACE_SEC = 900.0
+
 DEFAULT_STATE_ROOT = Path(
     os.environ.get("POOL_GUARD_STATE_DIR") or os.path.expanduser("~/.local/state/pool44-1231")
 )
@@ -540,6 +544,9 @@ class PoolGuard:
             if cold_delay
             else max(percentile_nearest_rank(delay_arr, 0.95) or 0.0, cur_delay or 0.0)
         )
+        # Historical delay samples can also come from old snapshots; bound them
+        # the same way so an idle period cannot inflate the lead line.
+        delay_p95 = min(delay_p95, self.policy.max_sample_age_for_lead_sec)
         switch_p95 = (
             self.policy.cold_start_switch_p95_s
             if cold_switch
@@ -909,7 +916,12 @@ class PoolGuard:
             if rem is not None and samp is not None:
                 delay = ts - samp
                 if -self.policy.max_future_skew_sec <= delay <= self.policy.stale_quota_sec:
-                    self._append_sample(state, "sample_delay_s", max(0.0, delay))
+                    # Cap the recorded delay: reading an old snapshot is not a
+                    # predictor of future sample delay.
+                    self._append_sample(
+                        state, "sample_delay_s",
+                        min(max(0.0, delay), self.policy.max_sample_age_for_lead_sec),
+                    )
                     prev_since = q.get("value_since_epoch")
                     if (
                         not account_changed
@@ -1911,7 +1923,7 @@ def read_orca_autoswitch_hint(state_path: Optional[Path] = None) -> Dict[str, An
     }
 
 
-def read_live_astra_quota(state_path: Optional[Path] = None) -> Dict[str, Any]:
+def read_live_astra_quota(state_path: Optional[Path] = None, *, now: Optional[float] = None) -> Dict[str, Any]:
     """Read redacted live Astra quota from codex-usage-monitor state.json (no sessions/emails)."""
     p = Path(state_path) if state_path is not None else DEFAULT_ASTRA_STATE
     if not p.is_file():
@@ -1940,7 +1952,7 @@ def read_live_astra_quota(state_path: Optional[Path] = None) -> Dict[str, Any]:
         or (status_str not in ("ok", "") and not stale_pause)
     )
     resets_at = int(raw["account_5h_resets_at"]) if _is_finite_num(raw.get("account_5h_resets_at")) else None
-    now_ts = time.time()
+    now_ts = float(now) if now is not None else time.time()
     stale_exhausted = (
         is_stale
         and rem is not None
@@ -1974,12 +1986,20 @@ def read_live_astra_quota(state_path: Optional[Path] = None) -> Dict[str, Any]:
         and raw_monitor_short
         and redact_alias(raw_monitor_short) != redact_alias(hint["short"])
     )
+    # A mismatched label only relaxes gating for a bounded window right after a
+    # switch (so one probe turn can land a fresh snapshot under the new
+    # account). After the grace period a low/paused mismatched snapshot is
+    # treated as a real pause again -- we must not hand out probe slots to a
+    # genuinely exhausted account forever.
+    switch_age = (now_ts - float(hint["ts"])) if hint and _is_finite_num(hint.get("ts")) else None
+    in_switch_grace = switch_age is not None and 0.0 <= switch_age <= SWITCH_PENDING_GRACE_SEC
     if account_mismatch and (
         sampled is None
         or sampled < hint["ts"]
-        or paused
-        or rem is None
-        or rem <= 5.0
+        or (
+            in_switch_grace
+            and (paused or rem is None or rem <= 5.0)
+        )
     ):
         return {
             "ok": False,
